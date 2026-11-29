@@ -1,10 +1,8 @@
 //! Display scale detection from X11 properties. No Wayland dependency.
 //!
-//! X11 clients under XWayland learn the scale factor through XSettings
-//! (`Gdk/WindowScalingFactor`) and X resources (`Xft.dpi`). This module reads
-//! both over the existing X11 connection and turns them into a DPI value.
+//! Prefer the RandR output DPI hint. Fall back to XSettings and X resources
+//! on servers that do not advertise it, including XWayland.
 
-use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, Atom, ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
@@ -114,10 +112,17 @@ fn read_u32(data: &[u8], little: bool) -> u32 {
     }
 }
 
-/// Reads the X11Libre RandR per-output `DPI` property. 96 means 1x scaling.
-/// Returns the first integer DPI found across the active outputs.
+/// Returns the first valid RandR `DPI` value among connected outputs.
 fn randr_dpi(connection: &RustConnection, root: Window) -> Option<f32> {
-    let dpi_atom = atom(connection, "DPI")?;
+    let dpi_atom = connection
+        .intern_atom(true, b"DPI")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    if dpi_atom == x11rb::NONE {
+        return None;
+    }
     let resources = connection
         .randr_get_screen_resources_current(root)
         .ok()?
@@ -133,23 +138,36 @@ fn randr_dpi(connection: &RustConnection, root: Window) -> Option<f32> {
                 .map(|cookie| (output, cookie))
         })
         .collect();
+    let integer = u32::from(xproto::AtomEnum::INTEGER);
     for (output, cookie) in cookies {
         let Ok(info) = cookie.reply() else {
             continue;
         };
-        if info.connection == randr::Connection::CONNECTED {
-            let reply = connection
-                .get_property(false, output, dpi_atom, xproto::AtomEnum::INTEGER, 0, 1)
-                .ok()?
-                .reply()
-                .ok()?;
-            if reply.format == 32 && reply.value.len() >= 4 {
-                let little = connection.setup().image_byte_order == xproto::ImageOrder::LSB_FIRST;
-                let dpi = read_u32(&reply.value[..4], little) as f32;
-                if dpi > 0.0 {
-                    return Some(dpi);
-                }
-            }
+        if info.connection != randr::Connection::CONNECTED {
+            continue;
+        }
+        let Ok(cookie) =
+            connection.randr_get_output_property(output, dpi_atom, integer, 0, 1, false, false)
+        else {
+            continue;
+        };
+        let Ok(reply) = cookie.reply() else {
+            continue;
+        };
+        if reply.type_ != integer
+            || reply.format != 32
+            || reply.num_items != 1
+            || reply.bytes_after != 0
+        {
+            continue;
+        }
+        let Ok(bytes) = reply.data.as_slice().try_into() else {
+            continue;
+        };
+        // x11rb uses native byte order for protocol data, not the server's image order.
+        let dpi = i32::from_ne_bytes(bytes);
+        if dpi > 0 {
+            return Some(dpi as f32);
         }
     }
     None
@@ -168,20 +186,11 @@ fn property(connection: &RustConnection, window: Window, atom: Atom) -> Option<V
     }
 }
 
-fn atom(connection: &RustConnection, name: &str) -> Option<Atom> {
-    connection
-        .intern_atom(false, name.as_bytes())
-        .ok()?
-        .reply()
-        .ok()
-        .map(|reply| reply.atom)
-}
-
-/// Detects the effective DPI from XSettings and X resources.
+/// Detects the effective startup DPI from RandR, XSettings or X resources.
 ///
-/// Priority: XSettings `Gdk/WindowScalingFactor` scales `Xft/DPI` (or the
-/// base DPI if absent). X resources `Xft.dpi` is used when XSettings has no
-/// usable DPI. `GDK_SCALE` is a fallback when no X11 property is available.
+/// If no output supplies a DPI, use XSettings `Xft/DPI`, X resources
+/// `Xft.dpi`, or the base DPI, multiplied by XSettings `Gdk/WindowScalingFactor`
+/// or, if absent, `GDK_SCALE`.
 pub fn detect(connection: &RustConnection, root: Window) -> f32 {
     if let Some(dpi) = randr_dpi(connection, root) {
         return dpi.clamp(48.0, 384.0);
@@ -231,6 +240,75 @@ pub fn detect(connection: &RustConnection, root: Window) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x11rb::connection::Connection as _;
+
+    /// Verify the actual RandR request against a disposable Xvfb display.
+    #[test]
+    #[ignore = "requires RTTY_TEST_DISPLAY pointing to a disposable X server"]
+    fn reads_randr_output_dpi() {
+        let display = std::env::var("RTTY_TEST_DISPLAY").expect("set by the Xvfb test command");
+        let (connection, screen) = x11rb::connect(Some(&display)).unwrap();
+        let root = connection.setup().roots[screen].root;
+        let resources = connection
+            .randr_get_screen_resources_current(root)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let output = resources.outputs[0];
+        let dpi = connection
+            .intern_atom(false, b"DPI")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let integer = xproto::AtomEnum::INTEGER.into();
+        let set_dpi = |type_, format, count, data: &[u8]| {
+            connection
+                .randr_change_output_property(
+                    output,
+                    dpi,
+                    type_,
+                    format,
+                    xproto::PropMode::REPLACE,
+                    count,
+                    data,
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+
+        set_dpi(integer, 32, 1, &144_i32.to_ne_bytes());
+        assert_eq!(randr_dpi(&connection, root), Some(144.0));
+        assert_eq!(detect(&connection, root), 144.0);
+
+        set_dpi(
+            integer,
+            32,
+            2,
+            &[144_i32, 192].map(i32::to_ne_bytes).concat(),
+        );
+        assert_eq!(randr_dpi(&connection, root), None);
+        set_dpi(
+            xproto::AtomEnum::CARDINAL.into(),
+            32,
+            1,
+            &144_u32.to_ne_bytes(),
+        );
+        assert_eq!(randr_dpi(&connection, root), None);
+        set_dpi(integer, 16, 1, &144_i16.to_ne_bytes());
+        assert_eq!(randr_dpi(&connection, root), None);
+        for invalid in [0_i32, -144] {
+            set_dpi(integer, 32, 1, &invalid.to_ne_bytes());
+            assert_eq!(randr_dpi(&connection, root), None);
+        }
+        connection
+            .randr_delete_output_property(output, dpi)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(randr_dpi(&connection, root), None);
+    }
 
     #[test]
     fn parses_xft_dpi_resource() {

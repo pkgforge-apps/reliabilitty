@@ -138,6 +138,11 @@ without restarting the window. `SIGHUP` forces a reload.
 
 See [`rtty.example.conf`](rtty.example.conf) for every option.
 
+With `FONT_DPI=0`, Reliabilitty uses the first valid RandR output `DPI` at
+startup (96 is 1x), then falls back to XSettings and X resources if no output
+provides it. A positive `FONT_DPI` overrides detection. Moving the window or
+changing an output's DPI does not automatically rescale an open terminal.
+
 ### Default bindings
 
 | Keys | Action |
@@ -219,6 +224,12 @@ cargo clippy --all-targets
 `--smoke` needs a reachable X11 display (`DISPLAY`), and returns success after
 drawing one frame. `Xvfb :99 -screen 0 1280x800x24` is enough for headless
 checks.
+
+The RandR DPI regression writes test properties to a disposable display:
+
+```sh
+xvfb-run -a sh -c 'export RTTY_TEST_DISPLAY="$DISPLAY"; exec cargo test --locked scale::tests::reads_randr_output_dpi -- --ignored --exact'
+```
 
 ## License
 
