@@ -1,4 +1,10 @@
 
+## [0.1.23](https://github.com/pkgforge-apps/reliabilitty/compare/v0.1.22...v0.1.23) - 2026-11-29
+
+### Bug Fixes
+
+- Follow monitor DPI when moving windows - ([6431c30](https://github.com/pkgforge-apps/reliabilitty/commit/6431c30855a48b90cd57e675e9603ce20e60d369))
+
 ## [0.1.22](https://github.com/pkgforge-apps/reliabilitty/compare/v0.1.21...v0.1.22) - 2026-11-29
 
 ### Bug Fixes
