@@ -138,10 +138,17 @@ without restarting the window. `SIGHUP` forces a reload.
 
 See [`rtty.example.conf`](rtty.example.conf) for every option.
 
-With `FONT_DPI=0`, Reliabilitty uses the first valid RandR output `DPI` at
-startup (96 is 1x), then falls back to XSettings and X resources if no output
-provides it. A positive `FONT_DPI` overrides detection. Moving the window or
-changing an output's DPI does not automatically rescale an open terminal.
+With `FONT_DPI=0`, Reliabilitty follows the RandR output `DPI` (96 is 1x)
+once the visible part of the window is on one monitor or across monitors with
+the same DPI. Off-screen areas do not count. A window that straddles monitors
+with different DPI keeps its current scale. During a mouse drag, the terminal
+requests the new window size but keeps the current text scale. On release,
+it applies the text scale and repeats the resize request in case the window
+manager ignored the first one.
+The resize preserves the terminal's rows and columns. If the window manager
+keeps the size fixed, the grid fits the available pixels instead.
+Monitors without a DPI hint use the XSettings and X resources fallback.
+A positive `FONT_DPI` overrides detection and stays fixed.
 
 ### Default bindings
 

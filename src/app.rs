@@ -43,6 +43,19 @@ struct Drag {
     last_col: usize,
 }
 
+const DPI_POINTER_CHECK: Duration = Duration::from_millis(40);
+const DPI_RELEASE_GRACE: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy)]
+struct DeferredMonitorDpi {
+    target: Option<f32>,
+    grid: Dimensions,
+    original_size: (u16, u16),
+    preview_requested: bool,
+    check_at: Instant,
+    release_seen: bool,
+}
+
 struct Click {
     at: Instant,
     x: i16,
@@ -111,6 +124,8 @@ struct App {
     frame_interval: Duration,
     resize_settle_at: Option<Instant>,
     pending_resize: Option<(u16, u16)>,
+    dpi_resize_until: Option<Instant>,
+    deferred_monitor_dpi: Option<DeferredMonitorDpi>,
     resize_indicator_until: Option<Instant>,
     fast_resize: bool,
     resize_present_rects: Option<Vec<(u16, u16, u16, u16)>>,
@@ -138,14 +153,14 @@ pub fn run(cli: Cli) -> Result<(), String> {
         .and_then(|metadata| metadata.modified().ok());
     let theme = Theme::from_config(&config.colors)?;
     let (connection, screen_number) = x11::connect()?;
-    let dpi = if config.font.dpi > 0.0 {
+    let initial_dpi = if config.font.dpi > 0.0 {
         config.font.dpi
     } else {
-        X11::detect_dpi(&connection, screen_number)
+        crate::scale::BASE_DPI
     };
     // Show the window with its background before scanning fonts, which is
     // the slowest part of startup. Cell metrics are corrected once fonts load.
-    let size_px = (config.font.size * dpi / 72.0).max(1.0);
+    let size_px = (config.font.size * initial_dpi / 72.0).max(1.0);
     let mut cell_width = config
         .font
         .cell_width
@@ -189,6 +204,7 @@ pub fn run(cli: Cli) -> Result<(), String> {
     };
     x11.present(&canvas, &full, cell_height, 0);
 
+    let dpi = x11.configure_dpi(config.font.dpi);
     let font_index = FontIndex::new();
     let mut renderer = Renderer::new(&config.font, dpi, None, font_index)?;
     renderer.set_cursor_options(config.cursor.thickness, config.cursor.unfocused_hollow);
@@ -387,6 +403,8 @@ pub fn run(cli: Cli) -> Result<(), String> {
         frame_interval: base_frame_interval,
         resize_settle_at: None,
         pending_resize: None,
+        dpi_resize_until: None,
+        deferred_monitor_dpi: None,
         resize_indicator_until: None,
         fast_resize: false,
         resize_present_rects: None,
@@ -429,11 +447,23 @@ impl App {
                 .x11
                 .sync_frame_interval()
                 .unwrap_or(self.base_frame_interval);
-            let resized = self.pending_resize.is_some();
-            if let Some((width, height)) = self.pending_resize.take() {
+            let resize = self.pending_resize.take();
+            let dpi_settled = self
+                .dpi_resize_until
+                .is_some_and(|until| resize.is_some() || now >= until);
+            let resized = resize.is_some() || dpi_settled;
+            if dpi_settled {
+                self.dpi_resize_until = None;
+                self.resize_to_window(false);
+            } else if let Some((width, height)) = resize {
                 self.x11.set_size(width, height);
-                self.resize_to_window(true);
-                self.resize_indicator_until = Some(now + Duration::from_millis(600));
+                let preview = self
+                    .deferred_monitor_dpi
+                    .is_some_and(|dpi| dpi.preview_requested);
+                self.resize_to_window(!preview);
+                if !preview {
+                    self.resize_indicator_until = Some(now + Duration::from_millis(600));
+                }
             }
             let mut token = [0u8; 8];
             // SAFETY: pty_wake is a valid nonblocking eventfd; token is 8 bytes.
@@ -463,13 +493,17 @@ impl App {
             if self.force_reload || now >= self.next_config_check {
                 self.maybe_reload(now);
             }
+            if !self.quit {
+                self.finish_deferred_monitor_dpi(now);
+            }
             let sync_hold = self
                 .sync_output_since
                 .is_some_and(|since| now.duration_since(since) < Duration::from_millis(100));
             let idle = now.duration_since(self.last_pty_input) >= Duration::from_millis(10);
-            if resized
-                || (!sync_hold && (idle || now >= self.next_frame))
-                || self.x11.sync_pending()
+            if self.dpi_resize_until.is_none()
+                && (resized
+                    || (!sync_hold && (idle || now >= self.next_frame))
+                    || self.x11.sync_pending())
             {
                 self.cursor_damage();
                 self.render(now);
@@ -547,6 +581,11 @@ impl App {
             } => self.handle_button(button, pressed, x, y, time, mods, state, now),
             UiEvent::Motion { x, y, mods, state } => self.handle_motion(x, y, mods, state, now),
             UiEvent::Resize { width, height } => self.pending_resize = Some((width, height)),
+            UiEvent::MonitorDpi(dpi) => {
+                if let Err(error) = self.update_monitor_dpi(dpi, now) {
+                    eprintln!("rtty: monitor DPI: {error}");
+                }
+            }
             UiEvent::Expose => {
                 // The resize-induced Expose is removed in X11::poll(); any
                 // Expose reaching here is genuine (uncovered region, etc.).
@@ -1325,6 +1364,7 @@ impl App {
         match Config::load(Some(&path)) {
             Ok(loaded) => {
                 let old_title = self.config.window.title.clone();
+                let old_font_dpi = self.config.font.dpi;
                 let theme = match Theme::from_config(&loaded.config.colors) {
                     Ok(theme) => theme,
                     Err(error) => {
@@ -1346,7 +1386,15 @@ impl App {
                     Err(error) => eprintln!("rtty: config: {error}"),
                 }
                 self.font_size_override = None;
-                if let Err(error) = self.rebuild_renderer() {
+                let dpi = if self.config.font.dpi == old_font_dpi {
+                    self.dpi
+                } else {
+                    if let Some(pending) = &mut self.deferred_monitor_dpi {
+                        pending.target = None;
+                    }
+                    self.x11.configure_dpi(self.config.font.dpi)
+                };
+                if let Err(error) = self.rebuild_renderer_at_dpi(dpi) {
                     eprintln!("rtty: config: {error}");
                 }
                 self.padding = self.config.window.padding;
@@ -1369,23 +1417,187 @@ impl App {
     }
 
     fn rebuild_renderer(&mut self) -> Result<(), String> {
+        self.rebuild_renderer_at_dpi(self.dpi)
+    }
+
+    fn rebuild_font(&mut self, dpi: f32) -> Result<(), String> {
         self.renderer
-            .rebuild(&self.config.font, self.dpi, self.font_size_override)?;
+            .rebuild(&self.config.font, dpi, self.font_size_override)?;
+        self.dpi = dpi;
         self.renderer.set_cursor_options(
             self.config.cursor.thickness,
             self.config.cursor.unfocused_hollow,
         );
         self.cell_width = self.renderer.cell_width();
         self.cell_height = self.renderer.cell_height();
+        self.redraw_all = true;
+        Ok(())
+    }
+
+    fn rebuild_renderer_at_dpi(&mut self, dpi: f32) -> Result<(), String> {
+        self.rebuild_font(dpi)?;
+        self.dpi_resize_until = None;
         self.resize_to_window(false);
         self.x11.set_size_hints(
             self.padding,
             self.cell_width,
             self.cell_height,
             scrollbar::width(self.cell_width),
-        )?;
-        self.redraw_all = true;
+        )
+    }
+
+    fn update_monitor_dpi(&mut self, target: Option<f32>, now: Instant) -> Result<(), String> {
+        let target = target.filter(|&dpi| dpi != self.dpi && self.config.font.dpi <= 0.0);
+        if let Some(mut pending) = self.deferred_monitor_dpi {
+            if pending.target != target {
+                pending.target = target;
+                let result = self.preview_monitor_resize(&mut pending);
+                self.deferred_monitor_dpi = Some(pending);
+                return result;
+            }
+            return Ok(());
+        }
+        let Some(dpi) = target else { return Ok(()) };
+        let grid = self.terminal_grid();
+        if self.x11.pointer_buttons_down() == Some(true) {
+            let mut pending = DeferredMonitorDpi {
+                target,
+                grid,
+                original_size: (self.x11.width(), self.x11.height()),
+                preview_requested: false,
+                check_at: now + DPI_POINTER_CHECK,
+                release_seen: false,
+            };
+            let result = self.preview_monitor_resize(&mut pending);
+            self.deferred_monitor_dpi = Some(pending);
+            return result;
+        }
+        self.apply_monitor_dpi(dpi, grid, false, now)
+    }
+
+    fn terminal_grid(&self) -> Dimensions {
+        Dimensions {
+            columns: u16::try_from(self.terminal.width()).unwrap_or(u16::MAX),
+            lines: u16::try_from(self.terminal.height()).unwrap_or(u16::MAX),
+        }
+    }
+
+    fn preview_monitor_resize(&mut self, pending: &mut DeferredMonitorDpi) -> Result<(), String> {
+        let Some(dpi) = pending.target else {
+            return Ok(());
+        };
+        if self.x11.wm_controls_size() {
+            return Ok(());
+        }
+        let Some((cell_width, cell_height)) =
+            self.renderer
+                .cell_size_at_dpi(&self.config.font, dpi, self.font_size_override)
+        else {
+            return Ok(());
+        };
+        let (width, height) = pending.grid.window_pixels(
+            self.config.window.padding,
+            cell_width,
+            cell_height,
+            scrollbar::width(cell_width),
+        );
+        if (width, height) != (self.x11.width(), self.x11.height()) {
+            self.x11.resize_window(width, height)?;
+            self.x11.set_dpi_drag_size(Some(pending.original_size));
+            pending.preview_requested = true;
+        }
         Ok(())
+    }
+
+    fn apply_monitor_dpi(
+        &mut self,
+        dpi: f32,
+        grid: Dimensions,
+        retry: bool,
+        now: Instant,
+    ) -> Result<(), String> {
+        self.rebuild_font(dpi)?;
+        self.pending_resize = None;
+        self.dpi_resize_until = None;
+        self.resize_indicator_until = None;
+        self.resize_present_rects = None;
+        let padding = self.config.window.padding;
+        let gutter = scrollbar::width(self.cell_width);
+        if let Err(error) =
+            self.x11
+                .set_size_hints(padding, self.cell_width, self.cell_height, gutter)
+        {
+            self.resize_to_window(false);
+            return Err(error);
+        }
+        let (width, height) =
+            grid.window_pixels(padding, self.cell_width, self.cell_height, gutter);
+        self.request_dpi_window_size((width, height), retry, now)
+    }
+
+    fn request_dpi_window_size(
+        &mut self,
+        (width, height): (u16, u16),
+        retry: bool,
+        now: Instant,
+    ) -> Result<(), String> {
+        let size_changed = (width, height) != (self.x11.width(), self.x11.height());
+        if self.x11.wm_controls_size() || (!size_changed && !retry) {
+            self.resize_to_window(false);
+            return Ok(());
+        }
+        if let Err(error) = self.x11.resize_window(width, height) {
+            self.resize_to_window(false);
+            return Err(error);
+        }
+        // Keep the grid until the WM replies. A tiled WM may decline or ignore the resize.
+        if size_changed {
+            self.dpi_resize_until = Some(now + Duration::from_millis(150));
+        } else {
+            self.resize_to_window(false);
+        }
+        Ok(())
+    }
+
+    fn finish_deferred_monitor_dpi(&mut self, now: Instant) {
+        let Some(pending) = self
+            .deferred_monitor_dpi
+            .as_mut()
+            .filter(|pending| now >= pending.check_at)
+        else {
+            return;
+        };
+        // The WM may own the pointer grab, so we won't receive its ButtonRelease.
+        match self.x11.pointer_buttons_down() {
+            Some(true) => {
+                pending.release_seen = false;
+                pending.check_at = now + DPI_POINTER_CHECK;
+            }
+            Some(false) if !pending.release_seen => {
+                // Let the WM finish processing the release before sending ConfigureWindow.
+                pending.release_seen = true;
+                pending.check_at = now + DPI_RELEASE_GRACE;
+            }
+            Some(false) => {
+                let pending = *pending;
+                self.deferred_monitor_dpi = None;
+                self.x11.set_dpi_drag_size(None);
+                let result = if let Some(dpi) = pending.target {
+                    self.apply_monitor_dpi(dpi, pending.grid, pending.preview_requested, now)
+                } else if pending.preview_requested {
+                    self.request_dpi_window_size(pending.original_size, true, now)
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = result {
+                    eprintln!("rtty: monitor DPI: {error}");
+                }
+            }
+            None => {
+                self.deferred_monitor_dpi = None;
+                self.x11.set_dpi_drag_size(None);
+            }
+        }
     }
 
     fn change_font_size(&mut self, delta: f32) {
@@ -1436,9 +1648,13 @@ impl App {
         let old_indicator =
             self.indicator_rect_for(self.canvas.width, self.canvas.height, old_cols, old_rows);
         let base = self.config.window.padding;
+        let preview_grid = self
+            .deferred_monitor_dpi
+            .filter(|pending| pending.preview_requested)
+            .map(|pending| pending.grid.resolved());
         let (mut pad_x, mut pad_y) = (base.x, base.y);
         let gutter = scrollbar::width(self.cell_width);
-        if self.config.window.dynamic_padding {
+        if self.config.window.dynamic_padding && preview_grid.is_none() {
             let available = width
                 .saturating_sub(base.x.saturating_mul(2))
                 .saturating_sub(gutter)
@@ -1460,8 +1676,9 @@ impl App {
             / self.cell_width.max(1) as usize;
         let rows = height.saturating_sub(pad_y.saturating_mul(2)).max(1) as usize
             / self.cell_height.max(1) as usize;
-        let cols = cols.max(1);
-        let rows = rows.max(1);
+        let (cols, rows) = preview_grid.map_or((cols.max(1), rows.max(1)), |(cols, rows)| {
+            (usize::from(cols), usize::from(rows))
+        });
         let grid_changed = cols != old_cols || rows != old_rows;
         let mut fast = from_configure && !padding_changed && self.fast_resize_allowed();
         if grid_changed {
@@ -1884,12 +2101,19 @@ impl App {
         let mut deadline = |d: Instant| {
             earliest = Some(earliest.map_or(d, |e| e.min(d)));
         };
-        if let Some(since) = self.sync_output_since {
-            deadline(since + Duration::from_millis(100));
+        if let Some(pending) = &self.deferred_monitor_dpi {
+            deadline(pending.check_at);
         }
-        if self.terminal.has_damage() || self.redraw_all {
-            deadline(self.last_pty_input + Duration::from_millis(10));
-            deadline(self.next_frame);
+        if let Some(until) = self.dpi_resize_until {
+            deadline(until);
+        } else {
+            if let Some(since) = self.sync_output_since {
+                deadline(since + Duration::from_millis(100));
+            }
+            if self.terminal.has_damage() || self.redraw_all {
+                deadline(self.last_pty_input + Duration::from_millis(10));
+                deadline(self.next_frame);
+            }
         }
         if self.cursor_blinking() {
             deadline(self.blink_deadline);

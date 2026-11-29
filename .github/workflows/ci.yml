@@ -53,9 +53,10 @@ jobs:
           cross build --release --locked --target x86_64-unknown-linux-musl
           strip target/x86_64-unknown-linux-musl/release/rtty
       - name: Install Xvfb
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xauth fonts-dejavu-core
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xauth xdotool fonts-dejavu-core
       - name: Test RandR output DPI
         run: |
           xvfb-run -a sh -c 'export RTTY_TEST_DISPLAY="$DISPLAY"; exec cargo test --locked scale::tests::reads_randr_output_dpi -- --ignored --exact'
+          xvfb-run -a -s '-screen 0 3840x1000x24' sh -c 'export RTTY_TEST_DISPLAY="$DISPLAY" RTTY_TEST_BINARY="$PWD/target/x86_64-unknown-linux-musl/release/rtty"; exec cargo test --locked --test monitor_dpi -- --ignored'
       - name: Smoke test
         run: xvfb-run -a timeout 60 target/x86_64-unknown-linux-musl/release/rtty --smoke

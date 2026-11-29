@@ -7,7 +7,7 @@ use x11rb::atom_manager;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::properties::WmSizeHints;
 use x11rb::protocol::Event;
-use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::shm::{self, ConnectionExt as _};
 use x11rb::protocol::sync;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
@@ -52,6 +52,7 @@ pub enum UiEvent {
         width: u16,
         height: u16,
     },
+    MonitorDpi(Option<f32>),
     Expose,
     Focus(bool),
     Close,
@@ -73,6 +74,7 @@ atom_manager! {
         _NET_WM_STATE_FULLSCREEN,
         _NET_WM_STATE_MAXIMIZED_VERT,
         _NET_WM_STATE_MAXIMIZED_HORZ,
+        _NET_FRAME_EXTENTS,
         _MOTIF_WM_HINTS,
         UTF8_STRING,
         CLIPBOARD,
@@ -289,6 +291,10 @@ pub struct X11 {
     background_alpha: u8,
     width: u16,
     height: u16,
+    monitor_dpi: Option<scale::MonitorDpi>,
+    reported_dpi: Option<f32>,
+    frame_extents: [i32; 4],
+    dpi_drag_size: Option<(u16, u16)>,
     keymap: Keymap,
     xkb: bool,
     shm: Option<ShmSegment>,
@@ -592,6 +598,10 @@ impl X11 {
             background_alpha,
             width,
             height,
+            monitor_dpi: None,
+            reported_dpi: None,
+            frame_extents: [0; 4],
+            dpi_drag_size: None,
             keymap,
             xkb,
             shm: None,
@@ -610,9 +620,88 @@ impl X11 {
         })
     }
 
-    pub fn detect_dpi(connection: &RustConnection, screen_number: usize) -> f32 {
-        let root = connection.setup().roots[screen_number].root;
-        scale::detect(connection, root)
+    pub fn configure_dpi(&mut self, configured: f32) -> f32 {
+        if configured > 0.0 {
+            if self.monitor_dpi.take().is_some() {
+                let _ = self
+                    .connection
+                    .randr_select_input(self.root, randr::NotifyMask::default())
+                    .ok()
+                    .and_then(|cookie| cookie.check().ok());
+            }
+            self.reported_dpi = None;
+            return configured;
+        }
+        if self.monitor_dpi.is_none() {
+            let mask = randr::NotifyMask::SCREEN_CHANGE
+                | randr::NotifyMask::CRTC_CHANGE
+                | randr::NotifyMask::OUTPUT_CHANGE
+                | randr::NotifyMask::OUTPUT_PROPERTY
+                | randr::NotifyMask::RESOURCE_CHANGE;
+            let _ = self
+                .connection
+                .randr_select_input(self.root, mask)
+                .ok()
+                .and_then(|cookie| cookie.check().ok());
+        }
+        let layout = scale::MonitorDpi::read(&self.connection, self.root);
+        let startup_dpi = layout.startup_dpi();
+        self.monitor_dpi = Some(layout);
+        self.frame_extents = self.read_frame_extents().unwrap_or_default();
+        self.reported_dpi = self.dpi_at_window();
+        self.reported_dpi.unwrap_or(startup_dpi)
+    }
+
+    fn dpi_at_window(&self) -> Option<f32> {
+        let layout = self.monitor_dpi.as_ref()?;
+        if let Some(dpi) = layout.uniform_dpi() {
+            return Some(dpi);
+        }
+        // ConfigureNotify coordinates may be relative to a window-manager frame.
+        let point = self
+            .connection
+            .translate_coordinates(self.window, self.root, 0, 0)
+            .ok()?
+            .reply()
+            .ok()?;
+        let [left, right, top, bottom] = self.frame_extents;
+        // Moving the frame can change the target. Our own preview resize cannot.
+        let (width, height) = self.dpi_drag_size.unwrap_or((self.width, self.height));
+        layout.for_window(scale::Rect {
+            x: i32::from(point.dst_x) - left,
+            y: i32::from(point.dst_y) - top,
+            width: i32::from(width) + left + right,
+            height: i32::from(height) + top + bottom,
+        })
+    }
+
+    pub fn set_dpi_drag_size(&mut self, size: Option<(u16, u16)>) {
+        self.dpi_drag_size = size;
+    }
+
+    fn read_frame_extents(&self) -> Option<[i32; 4]> {
+        let reply = self
+            .connection
+            .get_property(
+                false,
+                self.window,
+                self.atoms._NET_FRAME_EXTENTS,
+                AtomEnum::CARDINAL,
+                0,
+                4,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.value_len != 4 || reply.bytes_after != 0 {
+            return None;
+        }
+        let mut values = reply.value32()?;
+        let mut extents = [0; 4];
+        for extent in &mut extents {
+            *extent = i32::from(u16::try_from(values.next()?).ok()?);
+        }
+        Some(extents)
     }
 
     pub fn fd(&self) -> std::os::fd::RawFd {
@@ -794,6 +883,49 @@ impl X11 {
             )
             .map_err(|error| error.to_string())?;
         self.connection.flush().map_err(|error| error.to_string())
+    }
+
+    pub fn pointer_buttons_down(&self) -> Option<bool> {
+        let pointer = self
+            .connection
+            .query_pointer(self.root)
+            .ok()?
+            .reply()
+            .ok()?;
+        let buttons = KeyButMask::BUTTON1
+            | KeyButMask::BUTTON2
+            | KeyButMask::BUTTON3
+            | KeyButMask::BUTTON4
+            | KeyButMask::BUTTON5;
+        Some(u16::from(pointer.mask) & u16::from(buttons) != 0)
+    }
+
+    pub fn wm_controls_size(&self) -> bool {
+        if self.fullscreen {
+            return true;
+        }
+        let Some(state) = self
+            .connection
+            .get_property(
+                false,
+                self.window,
+                self.atoms._NET_WM_STATE,
+                AtomEnum::ATOM,
+                0,
+                u32::MAX,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        else {
+            return false;
+        };
+        state.value32().is_some_and(|mut atoms| {
+            atoms.any(|atom| {
+                atom == self.atoms._NET_WM_STATE_FULLSCREEN
+                    || atom == self.atoms._NET_WM_STATE_MAXIMIZED_VERT
+                    || atom == self.atoms._NET_WM_STATE_MAXIMIZED_HORZ
+            })
+        })
     }
 
     /// Presents damaged rows of the canvas. Damage is measured in terminal
@@ -1112,6 +1244,9 @@ impl X11 {
     pub fn poll(&mut self) -> Result<Vec<UiEvent>, String> {
         let mut events = Vec::new();
         let mut resize_at: Option<usize> = None;
+        let mut refresh_dpi = false;
+        let mut refresh_frame = false;
+        let mut moved = false;
         let original = (self.width, self.height);
         loop {
             let event = self
@@ -1121,9 +1256,27 @@ impl X11 {
             let Some(event) = event else {
                 break;
             };
+            if let Some(layout) = &self.monitor_dpi {
+                match &event {
+                    Event::RandrScreenChangeNotify(_) => refresh_dpi = true,
+                    Event::RandrNotify(notice) if layout.affects_layout(*notice) => {
+                        refresh_dpi = true
+                    }
+                    Event::MapNotify(notice) if notice.window == self.window => moved = true,
+                    Event::ReparentNotify(notice) if notice.window == self.window => moved = true,
+                    Event::PropertyNotify(notice)
+                        if notice.window == self.window
+                            && notice.atom == self.atoms._NET_FRAME_EXTENTS =>
+                    {
+                        refresh_frame = true;
+                    }
+                    _ => {}
+                }
+            }
             if let Event::ConfigureNotify(configure) = &event
                 && configure.window == self.window
             {
+                moved = true;
                 self.set_size(configure.width, configure.height);
                 push_resize(
                     &mut events,
@@ -1145,6 +1298,19 @@ impl X11 {
         // path repaints itself. Drop only that one; other Exposes in the batch
         // (e.g. an uncovered region) still need a full redraw.
         drop_resize_expose(&mut events, resize_at);
+        if refresh_dpi {
+            self.monitor_dpi = Some(scale::MonitorDpi::read(&self.connection, self.root));
+        }
+        if refresh_frame {
+            self.frame_extents = self.read_frame_extents().unwrap_or_default();
+        }
+        if moved || refresh_dpi || refresh_frame {
+            let dpi = self.dpi_at_window();
+            if self.reported_dpi != dpi {
+                self.reported_dpi = dpi;
+                events.push(UiEvent::MonitorDpi(dpi));
+            }
+        }
         Ok(events)
     }
 

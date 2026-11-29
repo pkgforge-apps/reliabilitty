@@ -423,6 +423,72 @@ struct GlyphRef {
 
 const ASCII_CACHE_LEN: usize = 96 * 4;
 
+struct FontMetrics {
+    cell_width: u16,
+    cell_height: u16,
+    baseline: f32,
+    underline_offset: f32,
+    stroke_size: f32,
+    size_px: f32,
+}
+
+impl FontMetrics {
+    fn measure(
+        font: FontRef<'_>,
+        config: &FontConfig,
+        dpi: f32,
+        size_override: Option<f32>,
+    ) -> Self {
+        let size_points = size_override.unwrap_or(config.size);
+        let dpi = if config.dpi > 0.0 {
+            config.dpi
+        } else {
+            dpi.clamp(48.0, 384.0)
+        };
+        let size_px = (size_points * dpi / 72.0).max(1.0);
+        let metrics = font.metrics(&[]).scale(size_px);
+        let ascent = metrics.ascent.max(1.0);
+        let descent = metrics.descent.max(0.0);
+        let leading = metrics.leading.max(0.0);
+        let cell_height = config
+            .cell_height
+            .unwrap_or_else(|| (ascent + descent + leading).round().max(1.0) as u16)
+            .max(1);
+        let baseline = ascent + leading / 2.0;
+        let glyph_metrics = font.glyph_metrics(&[]).scale(size_px);
+        let charmap = font.charmap();
+        let mut advance = glyph_metrics.advance_width(charmap.map('M'));
+        if advance <= 0.0 {
+            advance = glyph_metrics.advance_width(charmap.map('0'));
+        }
+        if advance <= 0.0 {
+            advance = size_px * 0.6;
+        }
+        let cell_width = config
+            .cell_width
+            .unwrap_or_else(|| advance.floor().max(1.0) as u16)
+            .max(1);
+        let underline_offset = if metrics.underline_offset > 0.0 {
+            metrics.underline_offset
+        } else {
+            size_px * 0.1
+        };
+        let stroke_size = if metrics.stroke_size > 0.0 {
+            metrics.stroke_size.max(1.0)
+        } else {
+            1.0
+        };
+        Self {
+            cell_width,
+            cell_height,
+            baseline,
+            underline_offset,
+            stroke_size,
+            size_px,
+        }
+    }
+}
+
 pub struct Renderer {
     cell_width: u16,
     cell_height: u16,
@@ -455,14 +521,6 @@ impl Renderer {
         size_override: Option<f32>,
         mut font_index: FontIndex,
     ) -> Result<Self, String> {
-        let size_points = size_override.unwrap_or(config.size);
-        let dpi = if config.dpi > 0.0 {
-            config.dpi
-        } else {
-            dpi.clamp(48.0, 384.0)
-        };
-        let size_px = (size_points * dpi / 72.0).max(1.0);
-
         font_index.load_matching_family(&config.normal.family);
         for extra in [&config.bold, &config.italic, &config.bold_italic]
             .into_iter()
@@ -530,39 +588,14 @@ impl Renderer {
         let font = fonts[0]
             .font()
             .ok_or_else(|| "the regular font could not be parsed".to_string())?;
-        let metrics = font.metrics(&[]).scale(size_px);
-        let ascent = metrics.ascent.max(1.0);
-        let descent = metrics.descent.max(0.0);
-        let leading = metrics.leading.max(0.0);
-        let cell_height = config
-            .cell_height
-            .unwrap_or_else(|| (ascent + descent + leading).round().max(1.0) as u16)
-            .max(1);
-        let baseline = ascent + leading / 2.0;
-        let glyph_metrics = font.glyph_metrics(&[]).scale(size_px);
-        let charmap = font.charmap();
-        let mut advance = glyph_metrics.advance_width(charmap.map('M'));
-        if advance <= 0.0 {
-            advance = glyph_metrics.advance_width(charmap.map('0'));
-        }
-        if advance <= 0.0 {
-            advance = size_px * 0.6;
-        }
-        let cell_width = config
-            .cell_width
-            .unwrap_or_else(|| advance.floor().max(1.0) as u16)
-            .max(1);
-
-        let underline_offset = if metrics.underline_offset > 0.0 {
-            metrics.underline_offset
-        } else {
-            size_px * 0.1
-        };
-        let stroke_size = if metrics.stroke_size > 0.0 {
-            metrics.stroke_size.max(1.0)
-        } else {
-            1.0
-        };
+        let FontMetrics {
+            cell_width,
+            cell_height,
+            baseline,
+            underline_offset,
+            stroke_size,
+            size_px,
+        } = FontMetrics::measure(font, config, dpi, size_override);
 
         let fallback_families = config.fallback.clone();
         let mut renderer = Self {
@@ -623,6 +656,17 @@ impl Renderer {
 
     pub fn cell_height(&self) -> u16 {
         self.cell_height
+    }
+
+    pub fn cell_size_at_dpi(
+        &self,
+        config: &FontConfig,
+        dpi: f32,
+        size_override: Option<f32>,
+    ) -> Option<(u16, u16)> {
+        let font = self.fonts[self.primary[0]].font()?;
+        let metrics = FontMetrics::measure(font, config, dpi, size_override);
+        Some((metrics.cell_width, metrics.cell_height))
     }
 
     /// Draws a single line of text with the regular font. Used for overlays
