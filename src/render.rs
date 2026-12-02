@@ -7,14 +7,17 @@ use std::sync::Arc;
 use fontdb::{Database, Family, Query, Stretch, Style, Weight};
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::shape::{Direction, ShapeContext};
+use swash::text::Script;
 use swash::{FontRef, GlyphId};
 use unicode_width::UnicodeWidthChar;
 
 use crate::config::{FontConfig, FontDescription};
 use crate::fonts::FontIndex;
+use crate::rtl;
 use crate::scrollbar;
 use crate::theme::{self, Rgb, Theme};
-use crate::vt::{Attrs, Cell, Color, Terminal};
+use crate::vt::{Attrs, Cell, Color, LineView, Terminal};
 
 #[derive(Default)]
 struct FastHasher(u64);
@@ -400,6 +403,27 @@ impl LoadedFont {
     }
 }
 
+/// Per-row scratch for right-to-left layout. `runs` is empty for rows that
+/// are drawn the ordinary way.
+#[derive(Default)]
+struct RtlRow {
+    chars: Vec<char>,
+    runs: Vec<(usize, usize)>,
+    fgs: Vec<Rgb>,
+}
+
+impl RtlRow {
+    fn load(&mut self, line: &LineView, width: usize, foreground: Rgb) {
+        self.chars
+            .extend((0..width).map(|col| match line.cell(col) {
+                Some(cell) if cell.width != 0 => cell.ch,
+                _ => '\0',
+            }));
+        rtl::runs(&self.chars, &mut self.runs);
+        self.fgs.resize(width, foreground);
+    }
+}
+
 struct GlyphBitmap {
     width: u32,
     height: u32,
@@ -510,6 +534,8 @@ pub struct Renderer {
     glyph_cache: FastMap<GlyphKey, Option<GlyphBitmap>>,
     fallback_cache: FastMap<(char, u8), Option<GlyphRef>>,
     scale_context: ScaleContext,
+    shape_context: ShapeContext,
+    bidi: bool,
 }
 
 impl Renderer {
@@ -619,6 +645,8 @@ impl Renderer {
             glyph_cache: FastMap::default(),
             fallback_cache: FastMap::default(),
             scale_context: ScaleContext::new(),
+            shape_context: ShapeContext::new(),
+            bidi: config.bidi,
         };
         renderer.remember_primary_families(config);
         Ok(renderer)
@@ -749,6 +777,10 @@ impl Renderer {
                 );
             }
             let mut match_index = 0usize;
+            let mut rtl = RtlRow::default();
+            if self.bidi && line.cells.iter().any(|cell| rtl::is_rtl_letter(cell.ch)) {
+                rtl.load(&line, terminal.width(), theme.foreground);
+            }
             for col in 0..terminal.width() {
                 let Some(cell) = line.cell(col) else {
                     break;
@@ -775,17 +807,24 @@ impl Renderer {
                     (col >= item.start && col <= item.end)
                         .then_some(Some(match_start + match_index) == search_current)
                 });
-                self.draw_cell(
+                let fg = self.draw_cell(
                     canvas,
                     terminal,
                     cell,
-                    origin_x + col as i32 * cell_w,
+                    origin_x + rtl::mirror(&rtl.runs, col) as i32 * cell_w,
                     y0,
                     selected,
                     highlight,
                     background,
                     background_alpha,
+                    rtl::run_at(&rtl.runs, col).is_none(),
                 );
+                if !rtl.runs.is_empty() {
+                    rtl.fgs[col] = fg;
+                }
+            }
+            if !rtl.runs.is_empty() {
+                self.draw_runs(canvas, terminal, &line, &rtl, origin_x, y0);
             }
         }
 
@@ -865,7 +904,8 @@ impl Renderer {
         highlight: Option<bool>,
         row_background: u32,
         background_alpha: u8,
-    ) {
+        text: bool,
+    ) -> Rgb {
         let theme = terminal.theme();
         let width = cell.width.max(1) as i32 * self.cell_width as i32;
         let height = self.cell_height as i32;
@@ -920,7 +960,118 @@ impl Renderer {
         if attrs.contains(Attrs::OVERLINE) {
             canvas.fill_rect(x, y, width, stroke, foreground);
         }
-        self.draw_text(canvas, terminal, cell, x, y, fg);
+        if text {
+            self.draw_text(canvas, terminal, cell, x, y, fg);
+        }
+        fg
+    }
+
+    /// Draws the right-to-left runs of a row. Cells were already filled; the
+    /// text of each run is laid out from its right edge, pieces in logical
+    /// order going left.
+    fn draw_runs(
+        &mut self,
+        canvas: &mut Canvas,
+        terminal: &Terminal,
+        line: &LineView,
+        rtl: &RtlRow,
+        origin_x: i32,
+        y: i32,
+    ) {
+        let cell_w = self.cell_width as i32;
+        for &(start, end) in &rtl.runs {
+            let mut right = origin_x + end as i32 * cell_w;
+            let mut i = start;
+            while i < end {
+                let (next, shaped) = rtl::piece(&rtl.chars, i, end);
+                let shaped_width = if shaped {
+                    self.draw_shaped(canvas, terminal, line, rtl, (i, next), right, y)
+                } else {
+                    None
+                };
+                right -= shaped_width.unwrap_or_else(|| {
+                    let width = (next - i) as i32 * cell_w;
+                    for (offset, &fg) in rtl.fgs[i..next].iter().enumerate() {
+                        let x = right - width + offset as i32 * cell_w;
+                        if let Some(cell) = line.cell(i + offset) {
+                            self.draw_text(canvas, terminal, cell, x, y, fg);
+                        }
+                    }
+                    width
+                });
+                i = next;
+            }
+        }
+    }
+
+    /// Shapes the cells `cols` as one Arabic-script word and draws it against
+    /// `right`, squeezing the advances when the word is wider than its cells.
+    /// Returns the width of the cells, or `None` when no single font has every
+    /// letter.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shaped(
+        &mut self,
+        canvas: &mut Canvas,
+        terminal: &Terminal,
+        line: &LineView,
+        rtl: &RtlRow,
+        cols: (usize, usize),
+        right: i32,
+        y: i32,
+    ) -> Option<i32> {
+        let first = line.cell(cols.0)?;
+        let style = style_index(first.attrs);
+        let mut text = String::new();
+        let mut starts = Vec::with_capacity(cols.1 - cols.0);
+        for col in cols.0..cols.1 {
+            let cell = line.cell(col)?;
+            starts.push(text.len());
+            text.push(cell.ch);
+            text.push_str(terminal.cell_extra(cell).unwrap_or(""));
+        }
+        let font_index = self.font_covering(&text, style)?;
+        let font = self.fonts[font_index as usize].font()?;
+        let mut shaper = self
+            .shape_context
+            .builder(font)
+            .script(Script::Arabic)
+            .direction(Direction::RightToLeft)
+            .size(self.size_px)
+            .build();
+        shaper.add_str(&text);
+        let mut glyphs = Vec::new();
+        shaper.shape_with(|cluster| {
+            let col =
+                cols.0 + starts.partition_point(|&at| at <= cluster.source.start as usize) - 1;
+            glyphs.extend(cluster.glyphs.iter().map(|glyph| (*glyph, col)));
+        });
+        let span = (cols.1 - cols.0) as f32 * self.cell_width as f32;
+        let natural: f32 = glyphs.iter().map(|(glyph, _)| glyph.advance).sum();
+        let scale = (span / natural).min(1.0);
+        let baseline = y as f32 + self.baseline;
+        let (offset_x, offset_y) = (
+            self.glyph_offset_x.round() as i32,
+            self.glyph_offset_y.round() as i32,
+        );
+        let mut pen = right as f32 - natural * scale;
+        for (glyph, col) in glyphs {
+            let at = GlyphRef {
+                font: font_index,
+                glyph: glyph.id,
+            };
+            let x = (pen + glyph.x * scale).round() as i32;
+            self.blit(
+                canvas,
+                at,
+                x,
+                baseline - glyph.y,
+                offset_x,
+                offset_y,
+                rtl.fgs[col],
+            );
+            pen += glyph.advance * scale;
+        }
+        Some(span as i32)
     }
 
     fn draw_text(
@@ -1009,6 +1160,28 @@ impl Renderer {
             }
             return;
         };
+        self.blit(
+            canvas,
+            glyph,
+            pen_x,
+            baseline,
+            glyph_offset_x,
+            glyph_offset_y,
+            color,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit(
+        &mut self,
+        canvas: &mut Canvas,
+        glyph: GlyphRef,
+        pen_x: i32,
+        baseline: f32,
+        glyph_offset_x: i32,
+        glyph_offset_y: i32,
+        color: Rgb,
+    ) {
         if let Some(bitmap) = self.rasterize(glyph) {
             let gx = pen_x + bitmap.left + glyph_offset_x;
             let gy = (baseline - bitmap.top as f32).round() as i32 + glyph_offset_y;
@@ -1052,6 +1225,20 @@ impl Renderer {
             );
             pen_x += width.min(2) as i32 * self.cell_width as i32;
         }
+    }
+
+    /// A loaded font that has a glyph for every character of `text`.
+    fn font_covering(&mut self, text: &str, style: u8) -> Option<u32> {
+        for ch in text.chars() {
+            let font = self.resolve_glyph(ch, style)?.font;
+            if text
+                .chars()
+                .all(|c| glyph_in_font(&self.fonts[font as usize], c).is_some())
+            {
+                return Some(font);
+            }
+        }
+        None
     }
 
     fn resolve_glyph(&mut self, ch: char, style: u8) -> Option<GlyphRef> {
@@ -1517,6 +1704,47 @@ mod tests {
         });
         let desc = FontDescription::default();
         assert!(query_face(&database, &desc, Weight::NORMAL, Style::Normal).is_some());
+    }
+
+    fn render_row(bidi: bool, bytes: &[u8]) -> Option<(Canvas, u16)> {
+        let config = FontConfig {
+            bidi,
+            ..FontConfig::default()
+        };
+        let mut renderer = Renderer::new(&config, 96.0, None, FontIndex::new()).ok()?;
+        let theme = Theme::from_config(&crate::config::ColorsConfig::default()).ok()?;
+        let mut terminal = Terminal::new(6, 1, 0, theme, crate::vt::CursorStyle::Block, false);
+        crate::vt::Parser::new().advance(bytes, &mut terminal);
+        let cell_width = renderer.cell_width();
+        let mut canvas = Canvas::new(cell_width * 6, renderer.cell_height());
+        let damage = terminal.take_damage();
+        renderer.draw(&mut canvas, &terminal, &damage, 0, 0, false, true, 255);
+        Some((canvas, cell_width))
+    }
+
+    #[test]
+    fn rows_without_rtl_text_draw_the_same_with_rtl_text_on() {
+        let bytes = b"\x1b[41mab\x1b[0m cd";
+        let (Some((off, _)), Some((on, _))) = (render_row(false, bytes), render_row(true, bytes))
+        else {
+            return;
+        };
+        assert_eq!(off.pixels, on.pixels);
+    }
+
+    #[test]
+    fn rtl_run_cells_are_mirrored_only_with_rtl_text_on() {
+        let bytes = "\x1b[41m\u{5d0}\x1b[0m\u{5d1}\u{5d2}".as_bytes();
+        let (Some((off, width)), Some((on, _))) =
+            (render_row(false, bytes), render_row(true, bytes))
+        else {
+            return;
+        };
+        let at = |canvas: &Canvas, col: u16| canvas.pixels[(col * width) as usize];
+        let red = at(&off, 0);
+        assert_ne!(red, at(&off, 2));
+        assert_eq!(at(&on, 2), red);
+        assert_ne!(at(&on, 0), red);
     }
 
     #[test]

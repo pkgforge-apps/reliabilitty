@@ -7,6 +7,7 @@ mod fonts;
 mod input;
 mod pty;
 mod render;
+mod rtl;
 mod scale;
 mod scrollbar;
 mod signals;
