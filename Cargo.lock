@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "reliabilitty"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "dirs",
  "fontdb",
