@@ -67,8 +67,12 @@ It is meant to be a terminal emulator that you can count on to always launch!
 | Search | yes | yes | yes | yes | yes | no | yes |
 | Vi mode | no | yes | no | yes | no | no | no |
 | Ligatures | no | no | no | yes | no | no | no |
+| Right-to-left text | yes* | no | no | no | yes | no | yes |
 | Kitty keyboard protocol | yes, disambiguation | yes | yes | yes | no | no | no |
 | Wayland | no | yes | yes | yes | yes | no | yes |
 | X11 | yes | yes | no | yes | yes | yes | yes |
+
+\* Disabled by default. Set `RTL_TEXT=true` (or `RTTY_RTL_TEXT=1`) to enable it.
+Enabling it has a performance impact on rows that contain right-to-left text.
 
 See [PERFORMANCE.md](PERFORMANCE.md) for benchmarks.

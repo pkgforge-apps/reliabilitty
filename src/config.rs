@@ -113,6 +113,7 @@ pub struct FontConfig {
     pub offset: Offset,
     pub glyph_offset: Offset,
     pub hinting: bool,
+    pub bidi: bool,
     pub cell_width: Option<u16>,
     pub cell_height: Option<u16>,
 }
@@ -130,6 +131,7 @@ impl Default for FontConfig {
             offset: Offset::default(),
             glyph_offset: Offset::default(),
             hinting: true,
+            bidi: false,
             cell_width: None,
             cell_height: None,
         }
@@ -141,6 +143,8 @@ fn default_fallbacks() -> Vec<String> {
         "Noto Sans Mono",
         "DejaVu Sans Mono",
         "Liberation Mono",
+        "Noto Sans Arabic",
+        "Noto Naskh Arabic",
         "Noto Sans Mono CJK SC",
         "Noto Sans Mono CJK JP",
         "Noto Sans Mono CJK KR",
@@ -594,6 +598,7 @@ fn apply_key(config: &mut Config, key: &str, value: &str) -> Result<bool, String
         "GLYPH_OFFSET_X" => config.font.glyph_offset.x = number(value, key)?,
         "GLYPH_OFFSET_Y" => config.font.glyph_offset.y = number(value, key)?,
         "HINTING" => config.font.hinting = boolean(value, key)?,
+        "RTL_TEXT" => config.font.bidi = boolean(value, key)?,
 
         "BACKGROUND" => config.colors.primary.background = value.into(),
         "FOREGROUND" => config.colors.primary.foreground = value.into(),

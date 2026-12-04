@@ -212,6 +212,11 @@ The current release intentionally keeps a narrow scope:
 - X11 only. No Wayland, Windows or macOS.
 - No XIM/IME support yet; dead keys are composed internally for Latin layouts.
 - No ligatures, font feature configuration or image protocols.
+- Right-to-left text is off by default. `RTL_TEXT=true` (or `RTTY_RTL_TEXT=1`)
+  joins Arabic-script letters and mirrors right-to-left runs on rows that
+  contain them; other rows are drawn as before. Selection, mouse columns and
+  the cursor stay logical, a left-to-right base direction is assumed, and
+  explicit bidi control characters are ignored.
 - Selection requests using X11 `INCR` transfers are refused rather than pasted
   partially. Large clipboard transfers may therefore be unavailable.
 - No tabs, splits, transparency blur or background images.
