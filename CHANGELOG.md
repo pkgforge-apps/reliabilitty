@@ -1,4 +1,10 @@
 
+## [0.1.24](https://github.com/pkgforge-apps/reliabilitty/compare/v0.1.23...v0.1.24) - 2026-12-04
+
+### Features
+
+- Shape and mirror right-to-left text behind RTL_TEXT ([#58](https://github.com/pkgforge-apps/reliabilitty/pull/58)) - ([2986c5f](https://github.com/pkgforge-apps/reliabilitty/commit/2986c5f09217145134b8e49c72e2d83446b44dbf))
+
 ## [0.1.23](https://github.com/pkgforge-apps/reliabilitty/compare/v0.1.22...v0.1.23) - 2026-11-29
 
 ### Bug Fixes
