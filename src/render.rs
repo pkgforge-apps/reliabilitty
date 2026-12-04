@@ -7,6 +7,7 @@ use std::sync::Arc;
 use fontdb::{Database, Family, Query, Stretch, Style, Weight};
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::shape::cluster::Glyph;
 use swash::shape::{Direction, ShapeContext};
 use swash::text::Script;
 use swash::{FontRef, GlyphId};
@@ -992,7 +993,11 @@ impl Renderer {
                 right -= shaped_width.unwrap_or_else(|| {
                     let width = (next - i) as i32 * cell_w;
                     for (offset, &fg) in rtl.fgs[i..next].iter().enumerate() {
-                        let x = right - width + offset as i32 * cell_w;
+                        let x = if shaped {
+                            right - (offset as i32 + 1) * cell_w
+                        } else {
+                            right - width + offset as i32 * cell_w
+                        };
                         if let Some(cell) = line.cell(i + offset) {
                             self.draw_text(canvas, terminal, cell, x, y, fg);
                         }
@@ -1030,21 +1035,7 @@ impl Renderer {
             text.push_str(terminal.cell_extra(cell).unwrap_or(""));
         }
         let font_index = self.font_covering(&text, style)?;
-        let font = self.fonts[font_index as usize].font()?;
-        let mut shaper = self
-            .shape_context
-            .builder(font)
-            .script(Script::Arabic)
-            .direction(Direction::RightToLeft)
-            .size(self.size_px)
-            .build();
-        shaper.add_str(&text);
-        let mut glyphs = Vec::new();
-        shaper.shape_with(|cluster| {
-            let col =
-                cols.0 + starts.partition_point(|&at| at <= cluster.source.start as usize) - 1;
-            glyphs.extend(cluster.glyphs.iter().map(|glyph| (*glyph, col)));
-        });
+        let glyphs = self.shape_word(font_index, &text)?;
         let span = (cols.1 - cols.0) as f32 * self.cell_width as f32;
         let natural: f32 = glyphs.iter().map(|(glyph, _)| glyph.advance).sum();
         let scale = (span / natural).min(1.0);
@@ -1054,7 +1045,8 @@ impl Renderer {
             self.glyph_offset_y.round() as i32,
         );
         let mut pen = right as f32 - natural * scale;
-        for (glyph, col) in glyphs {
+        for (glyph, source) in glyphs {
+            let col = cols.0 + starts.partition_point(|&at| at <= source) - 1;
             let at = GlyphRef {
                 font: font_index,
                 glyph: glyph.id,
@@ -1225,6 +1217,35 @@ impl Renderer {
             );
             pen_x += width.min(2) as i32 * self.cell_width as i32;
         }
+    }
+
+    /// Shapes `text` as one right-to-left Arabic-script run and returns its
+    /// glyphs in left-to-right drawing order, each with the byte offset of its
+    /// source cluster. swash keeps clusters in logical order, so they are
+    /// reversed here; the glyphs inside a cluster keep their order.
+    fn shape_word(&mut self, font_index: u32, text: &str) -> Option<Vec<(Glyph, usize)>> {
+        let font = self.fonts[font_index as usize].font()?;
+        let mut shaper = self
+            .shape_context
+            .builder(font)
+            .script(Script::Arabic)
+            .direction(Direction::RightToLeft)
+            .size(self.size_px)
+            .build();
+        shaper.add_str(text);
+        let mut logical = Vec::new();
+        let mut ends = Vec::new();
+        shaper.shape_with(|cluster| {
+            let source = cluster.source.start as usize;
+            logical.extend(cluster.glyphs.iter().map(|glyph| (*glyph, source)));
+            ends.push(logical.len());
+        });
+        let mut visual = Vec::with_capacity(logical.len());
+        for (index, &end) in ends.iter().enumerate().rev() {
+            let start = if index == 0 { 0 } else { ends[index - 1] };
+            visual.extend_from_slice(&logical[start..end]);
+        }
+        Some(visual)
     }
 
     /// A loaded font that has a glyph for every character of `text`.
@@ -1720,6 +1741,25 @@ mod tests {
         let damage = terminal.take_damage();
         renderer.draw(&mut canvas, &terminal, &damage, 0, 0, false, true, 255);
         Some((canvas, cell_width))
+    }
+
+    #[test]
+    fn shaped_words_are_returned_in_left_to_right_drawing_order() {
+        let Ok(mut renderer) = Renderer::new(&FontConfig::default(), 96.0, None, FontIndex::new())
+        else {
+            return;
+        };
+        let text = "\u{645}\u{631}\u{62d}\u{628}\u{627}";
+        let Some(font) = renderer.font_covering(text, 0) else {
+            return;
+        };
+        let glyphs = renderer.shape_word(font, text).unwrap();
+        let sources: Vec<usize> = glyphs.iter().map(|&(_, source)| source).collect();
+        assert!(
+            sources.windows(2).all(|pair| pair[0] >= pair[1]),
+            "{sources:?}"
+        );
+        assert!(sources.first() > sources.last(), "{sources:?}");
     }
 
     #[test]

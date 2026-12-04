@@ -143,6 +143,8 @@ fn default_fallbacks() -> Vec<String> {
         "Noto Sans Mono",
         "DejaVu Sans Mono",
         "Liberation Mono",
+        "Noto Sans Arabic",
+        "Noto Naskh Arabic",
         "Noto Sans Mono CJK SC",
         "Noto Sans Mono CJK JP",
         "Noto Sans Mono CJK KR",
