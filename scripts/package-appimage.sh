@@ -29,27 +29,26 @@ esac
 
 fake_appimage=${FAKE_APPIMAGE:-fake-appimage}
 binary=target/$target/release/rtty
-output=dist/$app-$platform.AppImage
 work=$(mktemp -d)
 trap 'rm -rf "$work"' 0
 cp packaging/linux/app.desktop "$work/$app.desktop"
 
+export OUTPATH="$PWD/dist"
+export OUTNAME="$app-$platform.AppImage"
+export APPNAME=Reliabilitty
+export VERSION="$version"
+export APPIMAGE_ARCH="$arch"
+export ARCH="$arch"
+export DESKTOP="$work/$app.desktop"
+export ICON="$PWD/assets/icons/256.png"
 if [ -n "${GITHUB_REPOSITORY:-}" ]; then
     export UPINFO="gh-releases-zsync|${GITHUB_REPOSITORY%/*}|${GITHUB_REPOSITORY#*/}|latest|*$platform.AppImage.zsync"
 fi
 
-mkdir -p dist
-"$fake_appimage" "$binary" \
-    --output dist \
-    --name "$app-$platform.AppImage" \
-    --app-name Reliabilitty \
-    --app-version "$version" \
-    --appimage-arch "$arch" \
-    --arch "$arch" \
-    --desktop "$work/$app.desktop" \
-    --icon "$PWD/assets/icons/256.png" \
-    --quiet
+mkdir -p "$OUTPATH"
+"$fake_appimage" "$binary" --quiet
+output=$OUTPATH/$OUTNAME
 "$fake_appimage" --inspect "$output" >/dev/null
-if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+if [ -n "${UPINFO:-}" ]; then
     test -f "$output.zsync"
 fi
