@@ -97,6 +97,17 @@ cp "./reliabilitty-$(uname -m)-linux/share/applications/reliabilitty.desktop" "$
 cp -r "./reliabilitty-$(uname -m)-linux/share/icons" "${XDG_DATA_HOME:-$HOME/.local/share}/"
 ```
 
+Or download the AppImage for x86_64 or aarch64:
+
+```sh
+wget -O "reliabilitty-anylinux-$(uname -m).AppImage" \
+  "https://github.com/pkgforge-apps/reliabilitty/releases/latest/download/reliabilitty-anylinux-$(uname -m).AppImage" && \
+chmod +x "reliabilitty-anylinux-$(uname -m).AppImage"
+```
+
+The AppImage is the same static binary with AppImage metadata and no embedded
+runtime. A `.zsync` file is published beside it for AppImageUpdate.
+
 ## Usage
 
 ```sh

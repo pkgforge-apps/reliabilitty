@@ -1,8 +1,8 @@
 name: release
 
-# Builds the static Linux tarballs: the binary, desktop entry and icons.
-# release-plz creates the draft release and tag before this runs. The publish
-# job attaches every asset before taking the release out of draft.
+# Builds the static Linux tarballs and AppImages: the binary, desktop entry
+# and icons. release-plz creates the draft release and tag before this runs.
+# The publish job attaches every asset before taking the release out of draft.
 on:
   workflow_dispatch:
     inputs:
@@ -19,6 +19,10 @@ concurrency:
 
 permissions: {}
 
+env:
+  FAKE_APPIMAGE_VERSION: 0.1.0
+  FAKE_APPIMAGE_SHA256: 7f0316bcc86a71d5ae9b9be59142c50436064a670c74e494af50e4d90303346d
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -28,8 +32,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-musl, platform: x86_64-linux }
-          - { target: aarch64-unknown-linux-musl, platform: aarch64-linux }
+          - { target: x86_64-unknown-linux-musl, platform: x86_64-linux, arch: x86_64 }
+          - { target: aarch64-unknown-linux-musl, platform: aarch64-linux, arch: aarch64 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,12 +50,32 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cross build --release --locked --target ${{ matrix.target }}
+      - name: Install fake-appimage
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/fake-appimage" \
+            "https://github.com/pkgforge-dev/fake-appimage/releases/download/$FAKE_APPIMAGE_VERSION/fake-appimage-x86_64-linux"
+          echo "$FAKE_APPIMAGE_SHA256  $RUNNER_TEMP/fake-appimage" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/fake-appimage"
+          echo "FAKE_APPIMAGE=$RUNNER_TEMP/fake-appimage" >> "$GITHUB_ENV"
       - name: Package archive
         run: sh scripts/package.sh ${{ matrix.target }} ${{ matrix.platform }}
+      - name: Package AppImage
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: sh scripts/package-appimage.sh anylinux-${{ matrix.arch }} "${TAG#v}"
+      - name: Install Xvfb
+        if: matrix.arch == 'x86_64'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xauth xdotool fonts-dejavu-core
+      - name: Smoke test AppImage
+        if: matrix.arch == 'x86_64'
+        run: xvfb-run -a timeout 60 dist/reliabilitty-anylinux-x86_64.AppImage --smoke
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.platform }}
-          path: dist/*.tar.xz
+          path: |
+            dist/*.tar.xz
+            dist/*.AppImage
+            dist/*.AppImage.zsync
           if-no-files-found: error
 
   publish:
@@ -74,5 +98,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release upload "$TAG" dist/*.tar.xz --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"

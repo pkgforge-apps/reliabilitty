@@ -14,9 +14,9 @@ exclude = ["/.github", "/.agents", "/scripts"]
 name = "rtty"
 path = "src/main.rs"
 
-# Static binary only. No onelf, AppImage, macOS or Windows bundles.
+# Static binary with AppImage wrapper. No onelf, macOS or Windows bundles.
 [package.metadata.pkgforge]
-appimage = false
+appimage = true
 
 [dependencies]
 dirs = "7.0.0"
