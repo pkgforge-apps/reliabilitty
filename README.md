@@ -86,18 +86,7 @@ does not link libX11.
 
 ## Install
 
-Or just install the released binary:
-
-```sh
-wget -O "reliabilitty-$(uname -m)-linux.tar.xz" "https://github.com/pkgforge-apps/reliabilitty/releases/latest/download/reliabilitty-$(uname -m)-linux.tar.xz" && \
-tar -xJf "reliabilitty-$(uname -m)-linux.tar.xz" && \
-mkdir -p "${XDG_BIN_HOME:-$HOME/.local/bin}" "${XDG_DATA_HOME:-$HOME/.local/share}/applications" && \
-cp "./reliabilitty-$(uname -m)-linux/rtty" "${XDG_BIN_HOME:-$HOME/.local/bin}/" && \
-cp "./reliabilitty-$(uname -m)-linux/share/applications/reliabilitty.desktop" "${XDG_DATA_HOME:-$HOME/.local/share}/applications/" && \
-cp -r "./reliabilitty-$(uname -m)-linux/share/icons" "${XDG_DATA_HOME:-$HOME/.local/share}/"
-```
-
-Or download the AppImage for x86_64 or aarch64:
+Download the AppImage for x86_64 or aarch64:
 
 ```sh
 wget -O "reliabilitty-$(uname -m)-linux.AppImage" \
@@ -107,6 +96,17 @@ chmod +x "reliabilitty-$(uname -m)-linux.AppImage"
 
 The AppImage is the same static binary with AppImage metadata and no embedded
 runtime. A `.zsync` file is published beside it for AppImageUpdate.
+
+Alternatively, install the release tarball:
+
+```sh
+wget -O "reliabilitty-$(uname -m)-linux.tar.xz" "https://github.com/pkgforge-apps/reliabilitty/releases/latest/download/reliabilitty-$(uname -m)-linux.tar.xz" && \
+tar -xJf "reliabilitty-$(uname -m)-linux.tar.xz" && \
+mkdir -p "${XDG_BIN_HOME:-$HOME/.local/bin}" "${XDG_DATA_HOME:-$HOME/.local/share}/applications" && \
+cp "./reliabilitty-$(uname -m)-linux/rtty" "${XDG_BIN_HOME:-$HOME/.local/bin}/" && \
+cp "./reliabilitty-$(uname -m)-linux/share/applications/reliabilitty.desktop" "${XDG_DATA_HOME:-$HOME/.local/share}/applications/" && \
+cp -r "./reliabilitty-$(uname -m)-linux/share/icons" "${XDG_DATA_HOME:-$HOME/.local/share}/"
+```
 
 ## Usage
 
