@@ -1,4 +1,10 @@
 
+## [0.1.25](https://github.com/pkgforge-apps/reliabilitty/compare/v0.1.24...v0.1.25) - 2026-12-21
+
+### Features
+
+- Publish AppImage release assets ([#60](https://github.com/pkgforge-apps/reliabilitty/pull/60)) - ([ad6fc3f](https://github.com/pkgforge-apps/reliabilitty/commit/ad6fc3f904635e53c9a1ad53bbbb9e59d347cd7a))
+
 ## [0.1.24](https://github.com/pkgforge-apps/reliabilitty/compare/v0.1.23...v0.1.24) - 2026-12-04
 
 ### Features
