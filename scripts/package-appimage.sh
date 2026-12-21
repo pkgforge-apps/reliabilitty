@@ -4,8 +4,8 @@
 # Usage: scripts/package-appimage.sh <platform> <version>
 #   scripts/package-appimage.sh x86_64-linux 0.1.0
 #
-# Requires fake-appimage in PATH or FAKE_APPIMAGE pointing at it. When
-# GITHUB_REPOSITORY is set, also generates the .zsync control file.
+# Requires fake-appimage in PATH or FAKE_APPIMAGE pointing at it, and
+# GITHUB_REPOSITORY set. Also generates the .zsync control file.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -41,14 +41,10 @@ export APPIMAGE_ARCH="$arch"
 export ARCH="$arch"
 export DESKTOP="$work/$app.desktop"
 export ICON="$PWD/assets/icons/256.png"
-if [ -n "${GITHUB_REPOSITORY:-}" ]; then
-    export UPINFO="gh-releases-zsync|${GITHUB_REPOSITORY%/*}|${GITHUB_REPOSITORY#*/}|latest|*$platform.AppImage.zsync"
-fi
+export UPINFO="gh-releases-zsync|${GITHUB_REPOSITORY%/*}|${GITHUB_REPOSITORY#*/}|latest|*$platform.AppImage.zsync"
 
 mkdir -p "$OUTPATH"
 "$fake_appimage" "$binary" --quiet
 output=$OUTPATH/$OUTNAME
 "$fake_appimage" --inspect "$output" >/dev/null
-if [ -n "${UPINFO:-}" ]; then
-    test -f "$output.zsync"
-fi
+test -f "$output.zsync"
