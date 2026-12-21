@@ -14,6 +14,10 @@ concurrency:
 
 permissions: {}
 
+env:
+  FAKE_APPIMAGE_VERSION: 0.1.0
+  FAKE_APPIMAGE_SHA256: f870a4f3629ad0827e89a90e5bb9ff6321f695e630d180a2a4e677317c7cacae
+
 jobs:
   gates:
     runs-on: ubuntu-latest
@@ -52,6 +56,15 @@ jobs:
         run: |
           cross build --release --locked --target x86_64-unknown-linux-musl
           strip target/x86_64-unknown-linux-musl/release/rtty
+      - name: Install fake-appimage
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/fake-appimage" \
+            "https://github.com/pkgforge-dev/fake-appimage/releases/download/$FAKE_APPIMAGE_VERSION/fake-appimage-x86_64-linux"
+          echo "$FAKE_APPIMAGE_SHA256  $RUNNER_TEMP/fake-appimage" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/fake-appimage"
+          echo "FAKE_APPIMAGE=$RUNNER_TEMP/fake-appimage" >> "$GITHUB_ENV"
+      - name: Package AppImage
+        run: sh scripts/package-appimage.sh x86_64-linux 0.0.0
       - name: Install Xvfb
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xauth xdotool fonts-dejavu-core
       - name: Test RandR output DPI
@@ -59,4 +72,6 @@ jobs:
           xvfb-run -a sh -c 'export RTTY_TEST_DISPLAY="$DISPLAY"; exec cargo test --locked scale::tests::reads_randr_output_dpi -- --ignored --exact'
           xvfb-run -a -s '-screen 0 3840x1000x24' sh -c 'export RTTY_TEST_DISPLAY="$DISPLAY" RTTY_TEST_BINARY="$PWD/target/x86_64-unknown-linux-musl/release/rtty"; exec cargo test --locked --test monitor_dpi -- --ignored'
       - name: Smoke test
-        run: xvfb-run -a timeout 60 target/x86_64-unknown-linux-musl/release/rtty --smoke
+        run: |
+          xvfb-run -a timeout 60 target/x86_64-unknown-linux-musl/release/rtty --smoke
+          xvfb-run -a timeout 60 dist/reliabilitty-x86_64-linux.AppImage --smoke

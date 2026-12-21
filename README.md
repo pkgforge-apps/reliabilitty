@@ -86,7 +86,12 @@ does not link libX11.
 
 ## Install
 
-Or just install the released binary:
+Download the AppImage for x86_64 or aarch64 from the [latest release](https://github.com/pkgforge-apps/reliabilitty/releases/latest).
+
+The AppImage is the same static binary with AppImage metadata and no embedded
+runtime. A `.zsync` file is published beside it for AppImageUpdate.
+
+Alternatively, install the release tarball:
 
 ```sh
 wget -O "reliabilitty-$(uname -m)-linux.tar.xz" "https://github.com/pkgforge-apps/reliabilitty/releases/latest/download/reliabilitty-$(uname -m)-linux.tar.xz" && \

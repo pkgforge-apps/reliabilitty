@@ -304,10 +304,12 @@ Reliabilitty is an X11-only terminal emulator. The binary is `rtty`.
 It uses x11rb directly and renders text on the CPU with swash. There is
 no GUI toolkit, no GPU path and no macOS or Windows support.
 
-Releases are static musl tarballs for Linux x86_64 and aarch64. Each tarball
-holds the binary, the desktop entry and the icons. There are no AppImage,
-onelf, macOS, Windows or docs site assets. `ci.yml` and `release.yml` are
-app-specific because the shared workflows build those other formats.
+Releases are static musl tarballs and AppImages for Linux x86_64 and aarch64.
+Each tarball holds the binary, the desktop entry and the icons. The AppImages
+wrap the same static binaries with pkgforge-dev/fake-appimage, so they carry
+no runtime, and each has a `.zsync` for updates. There are no onelf, macOS,
+Windows or docs site assets. `ci.yml` and `release.yml` are app-specific
+because the shared workflows build those other formats.
 
 Configuration is a shell-style `rtty.conf` with `RTTY_*` environment
 overrides. The user prefers few comments: document non-obvious behavior
