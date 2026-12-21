@@ -32,8 +32,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-musl, platform: x86_64-linux, arch: x86_64 }
-          - { target: aarch64-unknown-linux-musl, platform: aarch64-linux, arch: aarch64 }
+          - { target: x86_64-unknown-linux-musl, platform: x86_64-linux }
+          - { target: aarch64-unknown-linux-musl, platform: aarch64-linux }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,13 +62,13 @@ jobs:
       - name: Package AppImage
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
-        run: sh scripts/package-appimage.sh anylinux-${{ matrix.arch }} "${TAG#v}"
+        run: sh scripts/package-appimage.sh ${{ matrix.platform }} "${TAG#v}"
       - name: Install Xvfb
-        if: matrix.arch == 'x86_64'
+        if: matrix.platform == 'x86_64-linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xauth xdotool fonts-dejavu-core
       - name: Smoke test AppImage
-        if: matrix.arch == 'x86_64'
-        run: xvfb-run -a timeout 60 dist/reliabilitty-anylinux-x86_64.AppImage --smoke
+        if: matrix.platform == 'x86_64-linux'
+        run: xvfb-run -a timeout 60 dist/reliabilitty-x86_64-linux.AppImage --smoke
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.platform }}

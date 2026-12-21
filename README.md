@@ -100,9 +100,9 @@ cp -r "./reliabilitty-$(uname -m)-linux/share/icons" "${XDG_DATA_HOME:-$HOME/.lo
 Or download the AppImage for x86_64 or aarch64:
 
 ```sh
-wget -O "reliabilitty-anylinux-$(uname -m).AppImage" \
-  "https://github.com/pkgforge-apps/reliabilitty/releases/latest/download/reliabilitty-anylinux-$(uname -m).AppImage" && \
-chmod +x "reliabilitty-anylinux-$(uname -m).AppImage"
+wget -O "reliabilitty-$(uname -m)-linux.AppImage" \
+  "https://github.com/pkgforge-apps/reliabilitty/releases/latest/download/reliabilitty-$(uname -m)-linux.AppImage" && \
+chmod +x "reliabilitty-$(uname -m)-linux.AppImage"
 ```
 
 The AppImage is the same static binary with AppImage metadata and no embedded

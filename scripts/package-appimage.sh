@@ -2,7 +2,7 @@
 # Wraps the static release binary in an AppImage in dist/.
 #
 # Usage: scripts/package-appimage.sh <platform> <version>
-#   scripts/package-appimage.sh anylinux-x86_64 0.1.0
+#   scripts/package-appimage.sh x86_64-linux 0.1.0
 #
 # Requires fake-appimage in PATH or FAKE_APPIMAGE pointing at it. When
 # GITHUB_REPOSITORY is set, also generates the .zsync control file.
@@ -13,11 +13,11 @@ platform=$1
 version=$2
 app=$(sed -n 's/^name = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 case $platform in
-    anylinux-x86_64)
+    x86_64-linux)
         target=x86_64-unknown-linux-musl
         arch=x86_64
         ;;
-    anylinux-aarch64)
+    aarch64-linux)
         target=aarch64-unknown-linux-musl
         arch=aarch64
         ;;

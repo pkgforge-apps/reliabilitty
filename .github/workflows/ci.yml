@@ -64,7 +64,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/fake-appimage"
           echo "FAKE_APPIMAGE=$RUNNER_TEMP/fake-appimage" >> "$GITHUB_ENV"
       - name: Package AppImage
-        run: sh scripts/package-appimage.sh anylinux-x86_64 0.0.0
+        run: sh scripts/package-appimage.sh x86_64-linux 0.0.0
       - name: Install Xvfb
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xauth xdotool fonts-dejavu-core
       - name: Test RandR output DPI
@@ -74,4 +74,4 @@ jobs:
       - name: Smoke test
         run: |
           xvfb-run -a timeout 60 target/x86_64-unknown-linux-musl/release/rtty --smoke
-          xvfb-run -a timeout 60 dist/reliabilitty-anylinux-x86_64.AppImage --smoke
+          xvfb-run -a timeout 60 dist/reliabilitty-x86_64-linux.AppImage --smoke
