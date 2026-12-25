@@ -425,4 +425,13 @@ fn terminal_resizes_when_crossing_monitors() {
         high,
         "FONT_DPI override must not follow RandR"
     );
+
+    set_dpi(80);
+    stays_at(low, &low_hints);
+    let low_path = std::env::temp_dir().join(format!("rtty-dpi-low-{}", std::process::id()));
+    let (_fresh, fresh) = launch(&display, &low_path.with_extension("fresh"), None);
+    std::fs::remove_file(low_path.with_extension("fresh")).unwrap();
+    until("a new terminal also ignores a DPI hint below 96", || {
+        (size(&connection, fresh) == low && hints(fresh) == low_hints).then_some(())
+    });
 }

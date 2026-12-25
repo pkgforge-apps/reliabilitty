@@ -153,7 +153,9 @@ manager ignored the first one.
 The resize preserves the terminal's rows and columns. If the window manager
 keeps the size fixed, the grid fits the available pixels instead.
 Monitors without a DPI hint use the XSettings and X resources fallback.
-A positive `FONT_DPI` overrides detection and stays fixed.
+A positive `FONT_DPI` overrides detection and stays fixed. Automatic detection
+never scales below 96 DPI, so the font never starts smaller than `FONT_SIZE`
+because of a hint published by another client.
 
 ### Default bindings
 

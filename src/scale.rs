@@ -10,6 +10,17 @@ use x11rb::rust_connection::RustConnection;
 /// DPI used when no scale information is available.
 pub const BASE_DPI: f32 = 96.0;
 
+/// Automatic detection never scales below 1x: other clients can publish hints
+/// smaller than the configured size, such as a lock screen applying its own
+/// resolution-derived DPI, and those must not shrink every terminal.
+const MIN_DETECTED_DPI: f32 = BASE_DPI;
+/// Upper bound for a detected DPI hint.
+const MAX_DETECTED_DPI: f32 = 384.0;
+
+fn detected_dpi(dpi: f32) -> f32 {
+    dpi.clamp(MIN_DETECTED_DPI, MAX_DETECTED_DPI)
+}
+
 /// A name/value pair from an XSettings blob.
 #[derive(Debug, PartialEq)]
 struct Setting {
@@ -128,7 +139,7 @@ fn output_dpi(connection: &RustConnection, output: randr::Output, atom: Atom) ->
     }
     // x11rb uses native byte order for protocol data, not the server's image order.
     let dpi = i32::from_ne_bytes(reply.data.as_slice().try_into().ok()?);
-    (dpi > 0).then(|| (dpi as f32).clamp(48.0, 384.0))
+    (dpi > 0).then(|| detected_dpi(dpi as f32))
 }
 
 #[derive(Clone, Copy)]
@@ -328,7 +339,7 @@ fn desktop_dpi(connection: &RustConnection, root: Window) -> f32 {
 
     let base = dpi.unwrap_or(BASE_DPI);
     let scale = scale_from_settings.or(env_scale).unwrap_or(1.0);
-    (base * scale).clamp(48.0, 384.0)
+    detected_dpi(base * scale)
 }
 
 #[cfg(test)]
@@ -455,6 +466,12 @@ mod tests {
         assert_eq!(output_dpi(&connection, output, dpi), Some(144.0));
         assert_eq!(MonitorDpi::read(&connection, root).startup_dpi(), 144.0);
 
+        for low in [48_i32, 80] {
+            set_dpi(integer, 32, 1, &low.to_ne_bytes());
+            assert_eq!(output_dpi(&connection, output, dpi), Some(96.0));
+            assert_eq!(MonitorDpi::read(&connection, root).startup_dpi(), 96.0);
+        }
+
         set_dpi(
             integer,
             32,
@@ -481,6 +498,15 @@ mod tests {
             .check()
             .unwrap();
         assert_eq!(output_dpi(&connection, output, dpi), None);
+    }
+
+    #[test]
+    fn automatic_dpi_never_shrinks_below_base() {
+        assert_eq!(detected_dpi(48.0), 96.0);
+        assert_eq!(detected_dpi(80.0), 96.0);
+        assert_eq!(detected_dpi(96.0), 96.0);
+        assert_eq!(detected_dpi(144.0), 144.0);
+        assert_eq!(detected_dpi(500.0), 384.0);
     }
 
     #[test]
