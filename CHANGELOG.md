@@ -1,4 +1,10 @@
 
+## [0.1.26](https://github.com/pkgforge-apps/reliabilitty/compare/v0.1.25...v0.1.26) - 2026-12-27
+
+### Features
+
+- Detect clickable URLs and underline on hover - ([4d79220](https://github.com/pkgforge-apps/reliabilitty/commit/4d792204af9a1eec9a69def6cc5364434bdd5bda))
+
 ## [0.1.25](https://github.com/pkgforge-apps/reliabilitty/compare/v0.1.24...v0.1.25) - 2026-12-21
 
 ### Features
