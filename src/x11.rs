@@ -48,6 +48,11 @@ pub enum UiEvent {
         mods: Mods,
         state: u16,
     },
+    Enter {
+        x: i16,
+        y: i16,
+    },
+    Leave,
     Resize {
         width: u16,
         height: u16,
@@ -1349,6 +1354,19 @@ impl X11 {
                     state: u16::from(event.state),
                 });
             }
+            Event::EnterNotify(event) => {
+                if event.event == self.window && event.mode == xproto::NotifyMode::NORMAL {
+                    output.push(UiEvent::Enter {
+                        x: event.event_x,
+                        y: event.event_y,
+                    });
+                }
+            }
+            Event::LeaveNotify(event) => {
+                if event.event == self.window && event.mode == xproto::NotifyMode::NORMAL {
+                    output.push(UiEvent::Leave);
+                }
+            }
             Event::Expose(event) => {
                 if event.window == self.window && event.count == 0 {
                     output.push(UiEvent::Expose);
@@ -1419,8 +1437,6 @@ impl X11 {
             }
             Event::PropertyNotify(_) => {}
             Event::VisibilityNotify(_) => {}
-            Event::EnterNotify(_) => {}
-            Event::LeaveNotify(_) => {}
             _ => {}
         }
     }

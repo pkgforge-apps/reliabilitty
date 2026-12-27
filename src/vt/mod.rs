@@ -3,10 +3,12 @@
 mod dispatch;
 mod parser;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::links;
 use crate::theme::{Rgb, Theme};
 
 pub use parser::Parser;
@@ -753,6 +755,52 @@ impl<'a> LineView<'a> {
         }
         Some(self.cells.get(col).copied().unwrap_or_else(Cell::blank))
     }
+
+    /// Content revision used to drop stale hover highlights.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+/// One visible row of a hovered URL. The range is in display columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoverSegment {
+    pub line: u64,
+    pub revision: u64,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Visible rows covered by a plain URL under the mouse pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverLink {
+    segments: Vec<HoverSegment>,
+}
+
+impl HoverLink {
+    pub fn segments(&self) -> &[HoverSegment] {
+        &self.segments
+    }
+
+    pub fn range(&self, line: u64, revision: u64) -> Option<(usize, usize)> {
+        self.segments
+            .iter()
+            .find(|segment| segment.line == line && segment.revision == revision)
+            .map(|segment| (segment.start, segment.end))
+    }
+
+    pub fn contains(&self, line: u64, revision: u64, col: usize) -> bool {
+        self.range(line, revision)
+            .is_some_and(|(start, end)| col >= start && col < end)
+    }
+}
+
+struct UrlMatch {
+    text: String,
+    start: usize,
+    end: usize,
+    hover: HoverLink,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1389,6 +1437,267 @@ impl Terminal {
         self.link_targets
             .get(id as usize - 1)
             .map(|target| &**target)
+    }
+
+    /// Resolves an OSC 8 link at a visible row and column, or detects a plain
+    /// URL in the logical line there.
+    pub fn link_target_at(&self, row: usize, col: usize) -> Option<Cow<'_, str>> {
+        if let Some(target) = self.link_at(row, col) {
+            return Some(Cow::Borrowed(target));
+        }
+        self.url_at(row, col).map(Cow::Owned)
+    }
+
+    /// Detects a plain-text URL at a visible row and column, joining any
+    /// wrapping rows of the same logical line.
+    pub fn url_at(&self, row: usize, col: usize) -> Option<String> {
+        self.url_match_at(row, col, false)
+            .map(|matched| matched.text[matched.start..matched.end].to_string())
+    }
+
+    /// Returns the visible cell segments of a plain URL for hover underlining.
+    /// OSC 8 links already draw a permanent underline, so they return `None`.
+    pub fn hover_link_at(&self, row: usize, col: usize) -> Option<HoverLink> {
+        if self.link_at(row, col).is_some() {
+            return None;
+        }
+        self.url_match_at(row, col, true)
+            .map(|matched| matched.hover)
+    }
+
+    fn combined_lines_len(&self) -> usize {
+        if self.in_alt() {
+            self.rows
+        } else {
+            self.scrollback.len() + self.rows
+        }
+    }
+
+    fn combined_line(&self, index: usize) -> Option<LineView<'_>> {
+        if self.in_alt() {
+            return (index < self.rows).then(|| LineView::from_line(self.line(index)));
+        }
+        let saved = self.scrollback.len();
+        if index < saved {
+            let (entry, cells) = self.scrollback.get_cells(index)?;
+            return Some(LineView::from_scrollback(entry, cells));
+        }
+        let row = index - saved;
+        (row < self.rows).then(|| LineView::from_line(self.line(row)))
+    }
+
+    fn logical_cols(&self, index: usize, last: usize) -> usize {
+        let Some(line) = self.combined_line(index) else {
+            return 0;
+        };
+        if !line.wrapped || index >= last || line.cells.len() != line.cols {
+            return line.cols;
+        }
+        let next_wide = self
+            .combined_line(index + 1)
+            .and_then(|next| next.cells.first().copied())
+            .is_some_and(|cell| cell.width == 2);
+        wrapped_line_content_len(line.cells, line.cols, next_wide)
+    }
+
+    fn logical_cell(&self, index: usize, col: usize) -> Cell {
+        self.combined_line(index)
+            .and_then(|line| line.cells.get(col).copied())
+            .unwrap_or_else(Cell::blank)
+    }
+
+    fn next_logical_cell(&self, index: usize, col: usize, last: usize) -> Option<(usize, usize)> {
+        let width = self.logical_cell(index, col).width.max(1) as usize;
+        let next_col = col + width;
+        if next_col < self.logical_cols(index, last) {
+            Some((index, next_col))
+        } else if index < last {
+            Some((index + 1, 0))
+        } else {
+            None
+        }
+    }
+
+    fn prev_logical_cell(
+        &self,
+        index: usize,
+        mut col: usize,
+        first: usize,
+        last: usize,
+    ) -> Option<(usize, usize)> {
+        if col > 0 {
+            col -= 1;
+            while col > 0 && self.logical_cell(index, col).width == 0 {
+                col -= 1;
+            }
+            return Some((index, col));
+        }
+        let mut index = index;
+        while index > first {
+            index -= 1;
+            let cols = self.logical_cols(index, last);
+            if cols > 0 {
+                let mut col = cols - 1;
+                while col > 0 && self.logical_cell(index, col).width == 0 {
+                    col -= 1;
+                }
+                return Some((index, col));
+            }
+        }
+        None
+    }
+
+    fn url_match_at(&self, row: usize, col: usize, want_hover: bool) -> Option<UrlMatch> {
+        let clicked_line = self.visible_line(row)?;
+        let visible_start = if self.in_alt() {
+            0
+        } else {
+            self.scrollback.len().saturating_sub(self.scroll_offset)
+        };
+        let clicked_index = visible_start + row;
+        let mut col = col.min(clicked_line.cols.saturating_sub(1));
+        while col > 0
+            && clicked_line
+                .cells
+                .get(col)
+                .is_some_and(|cell| cell.width == 0)
+        {
+            col -= 1;
+        }
+        let clicked_cell = clicked_line
+            .cells
+            .get(col)
+            .copied()
+            .unwrap_or_else(Cell::blank);
+        if !links::is_token_char(clicked_cell.ch) {
+            return None;
+        }
+        let total = self.combined_lines_len();
+        if clicked_index >= total {
+            return None;
+        }
+        let mut first = clicked_index;
+        while first > 0
+            && self
+                .combined_line(first - 1)
+                .is_some_and(|line| line.wrapped)
+        {
+            first -= 1;
+        }
+        let mut last = clicked_index;
+        while last + 1 < total && self.combined_line(last).is_some_and(|line| line.wrapped) {
+            last += 1;
+        }
+        let clicked = (clicked_index, col);
+        let mut token_start = clicked;
+        while let Some(previous) = self.prev_logical_cell(token_start.0, token_start.1, first, last)
+        {
+            if !links::is_token_char(self.logical_cell(previous.0, previous.1).ch) {
+                break;
+            }
+            token_start = previous;
+        }
+        let mut token_end = clicked;
+        while let Some(next) = self.next_logical_cell(token_end.0, token_end.1, last) {
+            if !links::is_token_char(self.logical_cell(next.0, next.1).ch) {
+                break;
+            }
+            token_end = next;
+        }
+        let mut bytes = 0usize;
+        let mut has_colon = false;
+        let mut has_www = false;
+        let mut w_run = 0u8;
+        let mut cursor = Some(token_start);
+        while let Some(position) = cursor {
+            let cell = self.logical_cell(position.0, position.1);
+            if cell.ch == ':' {
+                has_colon = true;
+            }
+            if cell.ch.eq_ignore_ascii_case(&'w') {
+                w_run = w_run.saturating_add(1);
+            } else {
+                if cell.ch == '.' && w_run >= 3 {
+                    has_www = true;
+                }
+                w_run = 0;
+            }
+            bytes += cell.ch.len_utf8() + self.cell_extra(cell).map_or(0, str::len);
+            if position == token_end {
+                break;
+            }
+            cursor = self.next_logical_cell(position.0, position.1, last);
+        }
+        if !has_colon && !has_www {
+            return None;
+        }
+        let mut text = String::with_capacity(bytes);
+        let mut clicked_at = None;
+        let mut cursor = Some(token_start);
+        while let Some(position) = cursor {
+            if position == clicked {
+                clicked_at = Some(text.len());
+            }
+            let cell = self.logical_cell(position.0, position.1);
+            text.push(cell.ch);
+            if let Some(extra) = self.cell_extra(cell) {
+                text.push_str(extra);
+            }
+            if position == token_end {
+                break;
+            }
+            cursor = self.next_logical_cell(position.0, position.1, last);
+        }
+        let clicked_at = clicked_at?;
+        let (start, end) = links::find_url_range(&text, clicked_at)?;
+        let mut segments: Vec<HoverSegment> = Vec::new();
+        if want_hover {
+            let visible_end = visible_start + self.rows;
+            let mut offset = 0usize;
+            let mut cursor = Some(token_start);
+            while let Some(position) = cursor {
+                if offset >= end {
+                    break;
+                }
+                let cell = self.logical_cell(position.0, position.1);
+                let cell_start = offset;
+                offset += cell.ch.len_utf8();
+                if let Some(extra) = self.cell_extra(cell) {
+                    offset += extra.len();
+                }
+                if offset > start
+                    && cell_start < end
+                    && position.0 >= visible_start
+                    && position.0 < visible_end
+                    && let Some(line) = self.combined_line(position.0)
+                {
+                    let col_end = position.1 + cell.width.max(1) as usize;
+                    if let Some(last_segment) = segments.last_mut()
+                        && last_segment.line == line.id
+                        && last_segment.revision == line.revision
+                    {
+                        last_segment.end = last_segment.end.max(col_end);
+                    } else {
+                        segments.push(HoverSegment {
+                            line: line.id,
+                            revision: line.revision,
+                            start: position.1,
+                            end: col_end,
+                        });
+                    }
+                }
+                if offset >= end || position == token_end {
+                    break;
+                }
+                cursor = self.next_logical_cell(position.0, position.1, last);
+            }
+        }
+        Some(UrlMatch {
+            text,
+            start,
+            end,
+            hover: HoverLink { segments },
+        })
     }
 
     pub fn has_selection(&self) -> bool {
@@ -2468,6 +2777,23 @@ impl Terminal {
 
     pub fn mark_row_public(&mut self, row: usize) {
         self.mark_row(row);
+    }
+
+    /// Marks the visible rows covered by old or new hover links for redraw.
+    pub fn mark_hover_dirty(&mut self, old: Option<&HoverLink>, new: Option<&HoverLink>) {
+        let matches = |hover: &HoverLink, line: u64| {
+            hover.segments().iter().any(|segment| segment.line == line)
+        };
+        for row in 0..self.rows {
+            let Some(line) = self.visible_line(row).map(|line| line.id) else {
+                continue;
+            };
+            if old.is_some_and(|hover| matches(hover, line))
+                || new.is_some_and(|hover| matches(hover, line))
+            {
+                self.mark_row(row);
+            }
+        }
     }
 
     pub fn mark_cursor_dirty(&mut self) {
@@ -4334,6 +4660,122 @@ mod tests {
         );
         assert_eq!(terminal.link_targets.len(), 1);
         assert_eq!(terminal.link_at(0, 0), terminal.link_at(0, 1));
+    }
+
+    #[test]
+    fn detects_urls_on_click() {
+        let mut terminal = terminal(2);
+        feed(&mut terminal, b"see https://example.com/path. done");
+        assert_eq!(
+            terminal.url_at(0, 6).as_deref(),
+            Some("https://example.com/path")
+        );
+        assert_eq!(terminal.url_at(0, 0), None);
+        assert_eq!(terminal.url_at(1, 10), None);
+        assert_eq!(
+            terminal.link_target_at(0, 6).as_deref(),
+            Some("https://example.com/path")
+        );
+    }
+
+    #[test]
+    fn detects_urls_across_wrapped_rows() {
+        let mut terminal = terminal(2);
+        feed(&mut terminal, b"x https://example.com/long/path");
+        assert_eq!(
+            terminal.url_at(0, 19).as_deref(),
+            Some("https://example.com/long/path")
+        );
+        assert_eq!(
+            terminal.url_at(1, 2).as_deref(),
+            Some("https://example.com/long/path")
+        );
+    }
+
+    #[test]
+    fn hover_link_covers_url_cells_and_wrapped_rows() {
+        let mut plain = terminal(2);
+        feed(&mut plain, b"see https://a.co ok");
+        let hover = plain.hover_link_at(0, 7).unwrap();
+        let line = plain.visible_line(0).unwrap();
+        assert_eq!(hover.range(line.id, line.revision()), Some((4, 16)));
+        assert!(hover.contains(line.id, line.revision(), 4));
+        assert!(!hover.contains(line.id, line.revision(), 16));
+        assert!(plain.hover_link_at(0, 0).is_none());
+        assert!(plain.hover_link_at(0, 17).is_none());
+
+        let mut wrapped = terminal(2);
+        feed(&mut wrapped, b"https://example.com/long");
+        let hover = wrapped.hover_link_at(0, 2).unwrap();
+        assert_eq!(hover.segments().len(), 2);
+        let first = wrapped.visible_line(0).unwrap();
+        let second = wrapped.visible_line(1).unwrap();
+        assert_eq!(hover.range(first.id, first.revision()), Some((0, 20)));
+        assert_eq!(hover.range(second.id, second.revision()), Some((0, 4)));
+        let hovered_second = wrapped.hover_link_at(1, 1).unwrap();
+        assert_eq!(hover, hovered_second);
+    }
+
+    #[test]
+    fn detects_urls_across_wide_wrap_padding() {
+        let theme = Theme::from_config(&crate::config::ColorsConfig::default()).unwrap();
+        let mut terminal = Terminal::new(10, 2, 100, theme, CursorStyle::Block, false);
+        feed(&mut terminal, "https://a\u{4e16}c".as_bytes());
+        assert_eq!(terminal.url_at(0, 1).as_deref(), Some("https://a\u{4e16}c"));
+        assert_eq!(terminal.url_at(1, 0).as_deref(), Some("https://a\u{4e16}c"));
+        let hover = terminal.hover_link_at(0, 1).unwrap();
+        assert_eq!(hover.segments().len(), 2);
+        let first = terminal.visible_line(0).unwrap();
+        let second = terminal.visible_line(1).unwrap();
+        assert_eq!(hover.range(first.id, first.revision()), Some((0, 9)));
+        assert_eq!(hover.range(second.id, second.revision()), Some((0, 3)));
+    }
+
+    #[test]
+    fn detects_wrapped_url_split_across_scrollback_and_screen() {
+        let mut terminal = terminal(2);
+        feed(&mut terminal, b"https://example.com/long\r\n");
+        assert_eq!(terminal.scrollback_len(), 1);
+        assert_eq!(
+            terminal.url_at(0, 1).as_deref(),
+            Some("https://example.com/long")
+        );
+        let hover = terminal.hover_link_at(0, 1).unwrap();
+        assert_eq!(hover.segments().len(), 1);
+        let visible = terminal.visible_line(0).unwrap();
+        assert_eq!(hover.range(visible.id, visible.revision()), Some((0, 4)));
+    }
+
+    #[test]
+    fn detects_urls_in_scrollback() {
+        let mut terminal = terminal(2);
+        feed(
+            &mut terminal,
+            b"https://example.com\r\nafter\r\nmore\r\nlast",
+        );
+        assert_eq!(terminal.scrollback_len(), 2);
+        terminal.scroll(-2);
+        assert_eq!(
+            terminal.url_at(0, 4).as_deref(),
+            Some("https://example.com")
+        );
+    }
+
+    #[test]
+    fn osc8_target_wins_over_detected_url() {
+        let mut terminal = terminal(2);
+        feed(
+            &mut terminal,
+            b"\x1b]8;;https://target.example\x1b\\https://shown.example\x1b]8;;\x1b\\",
+        );
+        assert_eq!(
+            terminal.link_target_at(0, 4).as_deref(),
+            Some("https://target.example")
+        );
+        assert_eq!(
+            terminal.url_at(0, 4).as_deref(),
+            Some("https://shown.example")
+        );
     }
 
     #[test]

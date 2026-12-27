@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod fonts;
 mod input;
+mod links;
 mod pty;
 mod render;
 mod rtl;

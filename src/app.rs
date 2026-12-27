@@ -19,7 +19,7 @@ use crate::render::{Canvas, Renderer, pixel};
 use crate::scrollbar;
 use crate::signals::Signals;
 use crate::theme::Theme;
-use crate::vt::{CursorStyle, Damage, Parser, SelectionMode, Terminal};
+use crate::vt::{CursorStyle, Damage, HoverLink, Parser, SelectionMode, Terminal};
 use crate::x11::{self, UiEvent, X11};
 
 struct PtyStream {
@@ -110,6 +110,9 @@ struct App {
     last_cursor: Option<(usize, usize)>,
     drag: Option<Drag>,
     scroll_drag: bool,
+    hover_link: Option<HoverLink>,
+    hover_probe: Option<(usize, usize, u64, u64)>,
+    pointer: Option<(i16, i16)>,
     last_click: Option<Click>,
     context_menu: Option<ContextMenu>,
     search: Option<SearchUi>,
@@ -389,6 +392,9 @@ pub fn run(cli: Cli) -> Result<(), String> {
         last_cursor: None,
         drag: None,
         scroll_drag: false,
+        hover_link: None,
+        hover_probe: None,
+        pointer: None,
         last_click: None,
         context_menu: None,
         search: None,
@@ -496,6 +502,7 @@ impl App {
             if !self.quit {
                 self.finish_deferred_monitor_dpi(now);
             }
+            self.refresh_hover();
             let sync_hold = self
                 .sync_output_since
                 .is_some_and(|since| now.duration_since(since) < Duration::from_millis(100));
@@ -546,6 +553,7 @@ impl App {
             if self.canvas.compact_stride(background) {
                 self.x11.reset_shm();
             }
+            self.clear_hover();
             if self.terminal.finish_deferred_resize() {
                 self.redraw_all = true;
             }
@@ -580,6 +588,14 @@ impl App {
                 state,
             } => self.handle_button(button, pressed, x, y, time, mods, state, now),
             UiEvent::Motion { x, y, mods, state } => self.handle_motion(x, y, mods, state, now),
+            UiEvent::Enter { x, y } => {
+                self.pointer = Some((x, y));
+                self.update_hover(x, y);
+            }
+            UiEvent::Leave => {
+                self.pointer = None;
+                self.clear_hover();
+            }
             UiEvent::Resize { width, height } => self.pending_resize = Some((width, height)),
             UiEvent::MonitorDpi(dpi) => {
                 if let Err(error) = self.update_monitor_dpi(dpi, now) {
@@ -604,6 +620,7 @@ impl App {
                     self.composer.reset();
                     self.scroll_drag = false;
                     self.drag = None;
+                    self.clear_hover();
                     self.close_context_menu();
                     self.x11.ungrab_pointer();
                 }
@@ -779,12 +796,30 @@ impl App {
             Action::Copy => self.copy_selection(true),
             Action::Paste => self.request_paste(false, time),
             Action::PasteSelection => self.request_paste(true, time),
-            Action::ScrollPageUp => self.terminal.scroll_page(true),
-            Action::ScrollPageDown => self.terminal.scroll_page(false),
-            Action::ScrollLineUp => self.terminal.scroll(-1),
-            Action::ScrollLineDown => self.terminal.scroll(1),
-            Action::ScrollToTop => self.terminal.scroll_to_top(),
-            Action::ScrollToBottom => self.terminal.scroll_to_bottom(),
+            Action::ScrollPageUp => {
+                self.clear_hover();
+                self.terminal.scroll_page(true);
+            }
+            Action::ScrollPageDown => {
+                self.clear_hover();
+                self.terminal.scroll_page(false);
+            }
+            Action::ScrollLineUp => {
+                self.clear_hover();
+                self.terminal.scroll(-1);
+            }
+            Action::ScrollLineDown => {
+                self.clear_hover();
+                self.terminal.scroll(1);
+            }
+            Action::ScrollToTop => {
+                self.clear_hover();
+                self.terminal.scroll_to_top();
+            }
+            Action::ScrollToBottom => {
+                self.clear_hover();
+                self.terminal.scroll_to_bottom();
+            }
             Action::IncreaseFontSize => self.change_font_size(1.0),
             Action::DecreaseFontSize => self.change_font_size(-1.0),
             Action::ResetFontSize => {
@@ -821,6 +856,17 @@ impl App {
     }
 
     fn open_link(&self, uri: &str) {
+        let normalized;
+        let uri = if uri
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"www."))
+        {
+            normalized = format!("https://{uri}");
+            normalized.as_str()
+        } else {
+            uri
+        };
         if let Err(error) = Command::new("xdg-open").arg(uri).spawn() {
             eprintln!("rtty: cannot open link: {error}");
         }
@@ -905,6 +951,7 @@ impl App {
     }
 
     fn open_context_menu(&mut self, x: i16, y: i16) {
+        self.clear_hover();
         self.context_menu = Some(ContextMenu { x, y, hover: None });
         self.redraw_all = true;
     }
@@ -995,12 +1042,14 @@ impl App {
         if self.scrollbar_hit(x) {
             if matches!(button, 4 | 5) {
                 if pressed {
+                    self.clear_hover();
                     let lines = self.config.scrolling.multiplier as i32;
                     self.terminal
                         .scroll(if button == 4 { -lines } else { lines });
                 }
             } else if button == 1 {
                 if pressed {
+                    self.clear_hover();
                     self.scroll_drag = true;
                     self.x11.grab_pointer();
                     self.set_scrollbar_offset(y);
@@ -1019,8 +1068,8 @@ impl App {
         let control =
             mods.control || state & u16::from(x11rb::protocol::xproto::KeyButMask::CONTROL) != 0;
         if pressed && button == 1 && control {
-            if let Some(uri) = self.terminal.link_at(row, col) {
-                self.open_link(uri);
+            if let Some(uri) = self.terminal.link_target_at(row, col) {
+                self.open_link(&uri);
                 return;
             }
         }
@@ -1030,6 +1079,7 @@ impl App {
             if !pressed {
                 return;
             }
+            self.clear_hover();
             let up = button == 4;
             if mouse_mode != crate::vt::MouseMode::Off && !shift {
                 let code = if up { 64 } else { 65 };
@@ -1055,6 +1105,7 @@ impl App {
         }
         let code = button - 1;
         if mouse_mode != crate::vt::MouseMode::Off && !shift {
+            self.clear_hover();
             if let Some(bytes) =
                 self.terminal
                     .mouse_report(code, col, row, pressed, false, mods.into())
@@ -1066,6 +1117,7 @@ impl App {
         match button {
             1 => {
                 if pressed {
+                    self.clear_hover();
                     let count = self.click_count(x, y, now);
                     let mode = match count {
                         1 => SelectionMode::Char,
@@ -1117,6 +1169,7 @@ impl App {
     }
 
     fn handle_motion(&mut self, x: i16, y: i16, mods: Mods, state: u16, now: Instant) {
+        self.pointer = Some((x, y));
         if self.handle_menu_motion(x, y) {
             return;
         }
@@ -1152,19 +1205,66 @@ impl App {
             | u16::from(x11rb::protocol::xproto::KeyButMask::BUTTON2)
             | u16::from(x11rb::protocol::xproto::KeyButMask::BUTTON3);
         let held = state & button_mask != 0;
-        if mode == crate::vt::MouseMode::AnyEvent
-            || (mode == crate::vt::MouseMode::ButtonEvent && held)
-        {
-            let Some((row, col)) = self.text_position(x, y) else {
-                return;
-            };
-            if let Some(bytes) = self
+        if (mode == crate::vt::MouseMode::AnyEvent
+            || (mode == crate::vt::MouseMode::ButtonEvent && held))
+            && let Some((row, col)) = self.text_position(x, y)
+            && let Some(bytes) = self
                 .terminal
                 .mouse_report(0, col, row, true, true, mods.into())
-            {
-                self.terminal.push_input(&bytes);
-            }
+        {
+            self.terminal.push_input(&bytes);
         }
+        self.update_hover(x, y);
+    }
+
+    fn clear_hover(&mut self) {
+        self.hover_probe = None;
+        self.set_hover(None);
+    }
+
+    fn refresh_hover(&mut self) {
+        if self.hover_link.is_none() {
+            return;
+        }
+        let Some((x, y)) = self.pointer else {
+            return;
+        };
+        self.update_hover(x, y);
+    }
+
+    fn set_hover(&mut self, hover: Option<HoverLink>) {
+        if self.hover_link == hover {
+            return;
+        }
+        let old = self.hover_link.take();
+        self.terminal.mark_hover_dirty(old.as_ref(), hover.as_ref());
+        self.hover_link = hover;
+    }
+
+    fn update_hover(&mut self, x: i16, y: i16) {
+        let Some((row, col)) = self.text_position(x, y) else {
+            self.clear_hover();
+            return;
+        };
+        let Some(line) = self.terminal.visible_line(row) else {
+            self.clear_hover();
+            return;
+        };
+        let (line_id, revision) = (line.id, line.revision());
+        let probe = (row, col, line_id, revision);
+        if self.hover_probe == Some(probe) {
+            return;
+        }
+        self.hover_probe = Some(probe);
+        if self
+            .hover_link
+            .as_ref()
+            .is_some_and(|hover| hover.contains(line_id, revision, col))
+        {
+            return;
+        }
+        let hover = self.terminal.hover_link_at(row, col);
+        self.set_hover(hover);
     }
 
     fn text_position(&self, x: i16, y: i16) -> Option<(usize, usize)> {
@@ -1624,6 +1724,7 @@ impl App {
         !self.terminal.has_selection()
             && self.search.is_none()
             && self.context_menu.is_none()
+            && self.hover_link.is_none()
             && self.bell_until.is_none()
     }
 
@@ -1640,6 +1741,8 @@ impl App {
     }
 
     fn resize_to_window(&mut self, from_configure: bool) {
+        let had_hover = self.hover_link.is_some();
+        self.clear_hover();
         let width = self.x11.width().max(1);
         let height = self.x11.height().max(1);
         let old_padding = self.padding;
@@ -1680,7 +1783,8 @@ impl App {
             (usize::from(cols), usize::from(rows))
         });
         let grid_changed = cols != old_cols || rows != old_rows;
-        let mut fast = from_configure && !padding_changed && self.fast_resize_allowed();
+        let mut fast =
+            from_configure && !padding_changed && !had_hover && self.fast_resize_allowed();
         if grid_changed {
             let old_cursor = (self.terminal.cursor.x, self.terminal.cursor.y);
             let moved = self
@@ -2026,6 +2130,7 @@ impl App {
                     cursor_on,
                     self.focused,
                     self.x11.background_alpha(),
+                    self.hover_link.as_ref(),
                 );
             }
             self.draw_resize_indicator();
@@ -2080,6 +2185,7 @@ impl App {
             cursor_on,
             self.focused,
             self.x11.background_alpha(),
+            self.hover_link.as_ref(),
         );
         if self.bell_until.is_some_and(|until| now < until) {
             for pixel in &mut self.canvas.pixels {
