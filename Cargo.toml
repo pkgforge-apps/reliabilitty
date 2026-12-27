@@ -18,6 +18,33 @@ path = "src/main.rs"
 [package.metadata.pkgforge]
 appimage = true
 
+[package.metadata.deb]
+name = "reliabilitty"
+maintainer = "Samueru-sama <xdglawyer@outlook.com>"
+priority = "optional"
+section = "x11"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+A small, fast, reliable X11 terminal emulator.
+Repo: https://github.com/pkgforge-apps/reliabilitty"""
+assets = [
+    # binary
+    ["target/release/rtty", "usr/bin/", "755"],
+    # desktop + icons
+    ["packaging/linux/app.desktop", "/usr/share/applications/reliabilitty.desktop", "644"],
+    ["assets/icon.svg", "/usr/share/icons/hicolor/scalable/apps/reliabilitty.svg", "644"],
+    ["assets/icons/16.png", "/usr/share/icons/hicolor/16x16/apps/reliabilitty.png", "644"],
+    ["assets/icons/24.png", "/usr/share/icons/hicolor/24x24/apps/reliabilitty.png", "644"],
+    ["assets/icons/32.png", "/usr/share/icons/hicolor/32x32/apps/reliabilitty.png", "644"],
+    ["assets/icons/48.png", "/usr/share/icons/hicolor/48x48/apps/reliabilitty.png", "644"],
+    ["assets/icons/64.png", "/usr/share/icons/hicolor/64x64/apps/reliabilitty.png", "644"],
+    ["assets/icons/128.png", "/usr/share/icons/hicolor/128x128/apps/reliabilitty.png", "644"],
+    ["assets/icons/256.png", "/usr/share/icons/hicolor/256x256/apps/reliabilitty.png", "644"],
+    ["assets/icons/512.png", "/usr/share/icons/hicolor/512x512/apps/reliabilitty.png", "644"],
+    # example config
+    ["rtty.example.conf", "/usr/share/doc/reliabilitty/rtty.example.conf", "644"],
+]
+
 [dependencies]
 dirs = "7.0.0"
 fontdb = "0.24.0"
