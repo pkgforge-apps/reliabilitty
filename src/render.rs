@@ -18,7 +18,7 @@ use crate::fonts::FontIndex;
 use crate::rtl;
 use crate::scrollbar;
 use crate::theme::{self, Rgb, Theme};
-use crate::vt::{Attrs, Cell, Color, LineView, Terminal};
+use crate::vt::{Attrs, Cell, Color, HoverLink, LineView, Terminal};
 
 #[derive(Default)]
 struct FastHasher(u64);
@@ -734,6 +734,7 @@ impl Renderer {
         cursor_on: bool,
         focused: bool,
         background_alpha: u8,
+        hover: Option<&HoverLink>,
     ) {
         let theme = terminal.theme();
         let background = pixel(canvas, theme.background, background_alpha);
@@ -767,6 +768,7 @@ impl Renderer {
                 search_cursor += 1;
             }
             let line_matches = &search[match_start..search_cursor];
+            let hover_range = hover.and_then(|hover| hover.range(line.id, line.revision()));
             let y0 = origin_y + row as i32 * cell_h;
             if !damage.all {
                 canvas.fill_rect(
@@ -808,6 +810,7 @@ impl Renderer {
                     (col >= item.start && col <= item.end)
                         .then_some(Some(match_start + match_index) == search_current)
                 });
+                let hovered = hover_range.is_some_and(|(start, end)| col >= start && col < end);
                 let fg = self.draw_cell(
                     canvas,
                     terminal,
@@ -819,6 +822,7 @@ impl Renderer {
                     background,
                     background_alpha,
                     rtl::run_at(&rtl.runs, col).is_none(),
+                    hovered,
                 );
                 if !rtl.runs.is_empty() {
                     rtl.fgs[col] = fg;
@@ -906,6 +910,7 @@ impl Renderer {
         row_background: u32,
         background_alpha: u8,
         text: bool,
+        hovered: bool,
     ) -> Rgb {
         let theme = terminal.theme();
         let width = cell.width.max(1) as i32 * self.cell_width as i32;
@@ -947,7 +952,7 @@ impl Renderer {
 
         let underline_y = y + (self.baseline + self.underline_offset).round() as i32;
         let stroke = self.stroke_size.round().max(1.0) as i32;
-        if attrs.contains(Attrs::UNDERLINE) || terminal.cell_has_link(cell) {
+        if attrs.contains(Attrs::UNDERLINE) || terminal.cell_has_link(cell) || hovered {
             canvas.fill_rect(x, underline_y, width, stroke, foreground);
         }
         if attrs.contains(Attrs::DOUBLE_UNDERLINE) {
@@ -1727,6 +1732,66 @@ mod tests {
         assert!(query_face(&database, &desc, Weight::NORMAL, Style::Normal).is_some());
     }
 
+    #[test]
+    fn hover_underline_is_drawn_on_hovered_url() {
+        let Ok(mut renderer) = Renderer::new(&FontConfig::default(), 96.0, None, FontIndex::new())
+        else {
+            return;
+        };
+        let theme = Theme::from_config(&crate::config::ColorsConfig::default()).unwrap();
+        let mut terminal = Terminal::new(20, 1, 0, theme, crate::vt::CursorStyle::Block, false);
+        crate::vt::Parser::new().advance(b"https://a.co", &mut terminal);
+        let hover = terminal.hover_link_at(0, 0).unwrap();
+        let cell_width = renderer.cell_width();
+        let mut plain = Canvas::new(cell_width * 20, renderer.cell_height());
+        let mut hovered = Canvas::new(cell_width * 20, renderer.cell_height());
+        let damage = crate::vt::Damage {
+            all: true,
+            rows: Vec::new(),
+            scroll: 0,
+        };
+        renderer.draw(&mut plain, &terminal, &damage, 0, 0, false, true, 255, None);
+        renderer.draw(
+            &mut hovered,
+            &terminal,
+            &damage,
+            0,
+            0,
+            false,
+            true,
+            255,
+            Some(&hover),
+        );
+        assert_ne!(plain.pixels, hovered.pixels);
+
+        crate::vt::Parser::new().advance(b"x", &mut terminal);
+        let mut stale = Canvas::new(cell_width * 20, renderer.cell_height());
+        let mut plain_after = Canvas::new(cell_width * 20, renderer.cell_height());
+        renderer.draw(
+            &mut stale,
+            &terminal,
+            &damage,
+            0,
+            0,
+            false,
+            true,
+            255,
+            Some(&hover),
+        );
+        renderer.draw(
+            &mut plain_after,
+            &terminal,
+            &damage,
+            0,
+            0,
+            false,
+            true,
+            255,
+            None,
+        );
+        assert_eq!(stale.pixels, plain_after.pixels);
+    }
+
     fn render_row(bidi: bool, bytes: &[u8]) -> Option<(Canvas, u16)> {
         let config = FontConfig {
             bidi,
@@ -1739,7 +1804,17 @@ mod tests {
         let cell_width = renderer.cell_width();
         let mut canvas = Canvas::new(cell_width * 6, renderer.cell_height());
         let damage = terminal.take_damage();
-        renderer.draw(&mut canvas, &terminal, &damage, 0, 0, false, true, 255);
+        renderer.draw(
+            &mut canvas,
+            &terminal,
+            &damage,
+            0,
+            0,
+            false,
+            true,
+            255,
+            None,
+        );
         Some((canvas, cell_width))
     }
 
